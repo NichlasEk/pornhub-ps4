@@ -545,6 +545,9 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
     double first_pts_sec = 0.0;
     auto wall_start = std::chrono::steady_clock::now();
     double pause_accum_sec = 0.0;
+    int stat_frames = 0;
+    double stat_decode_ms = 0.0;
+    auto stat_t0 = std::chrono::steady_clock::now();
 
     state_.store(paused_.load() ? State::Paused : State::Playing);
     set_status("");
@@ -560,9 +563,9 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
             if (stop_flag_.load() || seek_requested_.load()) break;
         }
 
-        // Throttle if audio queue is well buffered (> 0.6s)
+        // Only throttle if audio queue is huge (> 8s) so fMP4 audio bursts never stall video
         if (audio_dev_ != 0) {
-            while (SDL_GetQueuedAudioSize(audio_dev_) > 48000 * 2 * 2 * 3 / 5 &&
+            while (SDL_GetQueuedAudioSize(audio_dev_) > 48000 * 2 * 2 * 8 &&
                    !stop_flag_.load() && !seek_requested_.load() && !paused_.load()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
@@ -574,11 +577,68 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
         }
 
         if (pkt->stream_index == video_idx) {
+            auto dec_t0 = std::chrono::steady_clock::now();
             if (avcodec_send_packet(vctx, pkt) == 0) {
                 while (avcodec_receive_frame(vctx, frame) == 0) {
+                    auto dec_t1 = std::chrono::steady_clock::now();
+                    stat_decode_ms += std::chrono::duration<double, std::milli>(dec_t1 - dec_t0).count();
+                    dec_t0 = dec_t1;
+                    ++stat_frames;
+
                     int w = frame->width;
                     int h = frame->height;
                     if (w <= 0 || h <= 0) continue;
+
+                    // Compute PTS and pace video
+                    int64_t pts = frame->best_effort_timestamp;
+                    bool drop_publish = false;
+                    if (pts != AV_NOPTS_VALUE) {
+                        double pts_sec = pts * av_q2d(v_tb);
+                        if (!have_first_pts) {
+                            have_first_pts = true;
+                            first_pts_sec = pts_sec;
+                            wall_start = std::chrono::steady_clock::now();
+                            pause_accum_sec = 0.0;
+                        }
+                        double rel = pts_sec - first_pts_sec;
+                        current_time_.store(seg_base_sec + rel);
+
+                        double elapsed = std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - wall_start).count() - pause_accum_sec;
+                        double diff = rel - elapsed;
+                        if (diff > 0.005 && diff < 1.0) {
+                            vctx->skip_frame = AVDISCARD_DEFAULT;
+                            std::this_thread::sleep_for(
+                                std::chrono::milliseconds(static_cast<int>(diff * 1000.0)));
+                        } else if (diff < -0.15) {
+                            // Falling behind: skip non-reference frames to catch up smoothly
+                            vctx->skip_frame = AVDISCARD_NONREF;
+                            drop_publish = true;
+                        } else if (diff > -0.05) {
+                            vctx->skip_frame = AVDISCARD_DEFAULT;
+                        }
+                    }
+
+                    // Periodic telemetry to player.log (every 3s)
+                    double stat_dt = std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - stat_t0).count();
+                    if (stat_dt >= 3.0) {
+                        size_t ring_kb = 0;
+                        {
+                            std::lock_guard<std::mutex> lk(reader.mtx);
+                            ring_kb = reader.count / 1024;
+                        }
+                        Uint32 aq_ms = audio_dev_ ? (SDL_GetQueuedAudioSize(audio_dev_) / (48 * 4)) : 0;
+                        plog("perf: fps=" + std::to_string(stat_frames / stat_dt) +
+                             " avg_dec_ms=" + std::to_string(stat_frames ? stat_decode_ms / stat_frames : 0.0) +
+                             " ring_kb=" + std::to_string(ring_kb) +
+                             " audio_ms=" + std::to_string(aq_ms));
+                        stat_frames = 0;
+                        stat_decode_ms = 0.0;
+                        stat_t0 = std::chrono::steady_clock::now();
+                    }
+
+                    if (drop_publish) continue;
 
                     // Zero-copy fast path when decoder outputs YUV420P directly (99.9% of H.264)
                     AVFrame* src_yuv = frame;
@@ -599,28 +659,6 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
                         sws_scale(sws, frame->data, frame->linesize, 0, h,
                                   yuv_frame->data, yuv_frame->linesize);
                         src_yuv = yuv_frame;
-                    }
-
-                    // Compute PTS and pace video
-                    int64_t pts = frame->best_effort_timestamp;
-                    if (pts != AV_NOPTS_VALUE) {
-                        double pts_sec = pts * av_q2d(v_tb);
-                        if (!have_first_pts) {
-                            have_first_pts = true;
-                            first_pts_sec = pts_sec;
-                            wall_start = std::chrono::steady_clock::now();
-                            pause_accum_sec = 0.0;
-                        }
-                        double rel = pts_sec - first_pts_sec;
-                        current_time_.store(seg_base_sec + rel);
-
-                        double elapsed = std::chrono::duration<double>(
-                            std::chrono::steady_clock::now() - wall_start).count() - pause_accum_sec;
-                        double diff = rel - elapsed;
-                        if (diff > 0.005 && diff < 1.0) {
-                            std::this_thread::sleep_for(
-                                std::chrono::milliseconds(static_cast<int>(diff * 1000.0)));
-                        }
                     }
 
                     // Publish YUV420P frame
