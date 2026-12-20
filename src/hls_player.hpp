@@ -79,6 +79,7 @@ private:
 
     std::mutex frame_mtx_;
     VideoFrame latest_frame_;
+    VideoFrame upload_frame_;
     uint64_t uploaded_serial_ = 0;
 
     SDL_Texture* video_tex_ = nullptr;

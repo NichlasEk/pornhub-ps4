@@ -6,6 +6,7 @@
 #include <SDL_image.h>
 #include <SDL_ttf.h>
 #include <cstdio>
+#include <fstream>
 
 int main(int argc, char* argv[]) {
     platform::init_platform();
@@ -53,6 +54,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
     SDL_Renderer* renderer = SDL_CreateRenderer(
         window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!renderer) {
@@ -67,6 +69,16 @@ int main(int argc, char* argv[]) {
         http::global_cleanup();
         platform::shutdown_platform();
         return 1;
+    }
+
+    {
+        SDL_RendererInfo rinfo{};
+        SDL_GetRendererInfo(renderer, &rinfo);
+        std::ofstream lf(platform::data_dir() + "/player.log", std::ios::app);
+        if (lf.is_open()) {
+            lf << "=== startup: renderer=" << (rinfo.name ? rinfo.name : "null")
+               << " flags=0x" << std::hex << rinfo.flags << std::dec << "\n";
+        }
     }
 
     // Open first connected DualShock 4 / GameController

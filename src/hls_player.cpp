@@ -634,17 +634,18 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
                         }
                     }
 
-                    // Periodic telemetry to player.log (every 3s)
+                    // Periodic telemetry to player.log (every 1.5s)
                     double stat_dt = std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - stat_t0).count();
-                    if (stat_dt >= 3.0) {
+                    if (stat_dt >= 1.5) {
                         size_t ring_kb = 0;
                         {
                             std::lock_guard<std::mutex> lk(reader.mtx);
                             ring_kb = reader.count / 1024;
                         }
                         Uint32 aq_ms = audio_dev_ ? (SDL_GetQueuedAudioSize(audio_dev_) / (48 * 4)) : 0;
-                        plog("perf: fps=" + std::to_string(stat_frames / stat_dt) +
+                        plog("perf: " + std::to_string(w) + "x" + std::to_string(h) +
+                             " fps=" + std::to_string(stat_frames / stat_dt) +
                              " avg_dec_ms=" + std::to_string(stat_frames ? stat_decode_ms / stat_frames : 0.0) +
                              " ring_kb=" + std::to_string(ring_kb) +
                              " audio_ms=" + std::to_string(aq_ms));
@@ -824,25 +825,32 @@ void HlsPlayer::worker_thread(std::string hls_url, double start_sec) {
 }
 
 void HlsPlayer::render(SDL_Renderer* renderer, int win_w, int win_h) {
+    bool have_new = false;
     {
         std::lock_guard<std::mutex> lk(frame_mtx_);
         if (latest_frame_.serial != uploaded_serial_ &&
             latest_frame_.width > 0 && latest_frame_.height > 0) {
-            if (!video_tex_ || tex_w_ != latest_frame_.width || tex_h_ != latest_frame_.height) {
-                if (video_tex_) SDL_DestroyTexture(video_tex_);
-                video_tex_ = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_IYUV,
-                                               SDL_TEXTUREACCESS_STREAMING,
-                                               latest_frame_.width, latest_frame_.height);
-                tex_w_ = latest_frame_.width;
-                tex_h_ = latest_frame_.height;
-            }
-            if (video_tex_) {
-                SDL_UpdateYUVTexture(video_tex_, nullptr,
-                                     latest_frame_.y.data(), tex_w_,
-                                     latest_frame_.u.data(), tex_w_ / 2,
-                                     latest_frame_.v.data(), tex_w_ / 2);
-            }
-            uploaded_serial_ = latest_frame_.serial;
+            std::swap(upload_frame_, latest_frame_);
+            uploaded_serial_ = upload_frame_.serial;
+            have_new = true;
+        }
+    }
+
+    auto rt0 = std::chrono::steady_clock::now();
+    if (have_new) {
+        if (!video_tex_ || tex_w_ != upload_frame_.width || tex_h_ != upload_frame_.height) {
+            if (video_tex_) SDL_DestroyTexture(video_tex_);
+            video_tex_ = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_IYUV,
+                                           SDL_TEXTUREACCESS_STREAMING,
+                                           upload_frame_.width, upload_frame_.height);
+            tex_w_ = upload_frame_.width;
+            tex_h_ = upload_frame_.height;
+        }
+        if (video_tex_) {
+            SDL_UpdateYUVTexture(video_tex_, nullptr,
+                                 upload_frame_.y.data(), tex_w_,
+                                 upload_frame_.u.data(), tex_w_ / 2,
+                                 upload_frame_.v.data(), tex_w_ / 2);
         }
     }
 
@@ -865,5 +873,17 @@ void HlsPlayer::render(SDL_Renderer* renderer, int win_w, int win_h) {
             dst.y = 0;
         }
         SDL_RenderCopy(renderer, video_tex_, nullptr, &dst);
+    }
+
+    if (have_new) {
+        static int r_cnt = 0;
+        static double r_ms = 0.0;
+        auto rt1 = std::chrono::steady_clock::now();
+        r_ms += std::chrono::duration<double, std::milli>(rt1 - rt0).count();
+        if (++r_cnt >= 45) {
+            plog("render: avg_upload_copy_ms=" + std::to_string(r_ms / r_cnt));
+            r_cnt = 0;
+            r_ms = 0.0;
+        }
     }
 }
