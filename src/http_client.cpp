@@ -50,7 +50,8 @@ static void configure_common(CURL* curl,
                              const std::string& url,
                              const std::string& referer,
                              long timeout_sec,
-                             std::atomic<bool>* cancel) {
+                             std::atomic<bool>* cancel,
+                             bool allow_gzip) {
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_USERAGENT, kUserAgent);
     curl_easy_setopt(curl, CURLOPT_COOKIE, kCookies);
@@ -59,13 +60,15 @@ static void configure_common(CURL* curl,
     }
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 8L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 12L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_sec);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     // PS4 mbedTLS does not bundle system CA store; disable peer verify
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+    if (allow_gzip) {
+        curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+    }
 
     if (cancel) {
         curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
@@ -83,7 +86,7 @@ bool get_string(const std::string& url,
     CURL* curl = curl_easy_init();
     if (!curl) return false;
 
-    configure_common(curl, url, referer, timeout_sec, cancel);
+    configure_common(curl, url, referer, timeout_sec, cancel, true);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_string_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out_body);
 
@@ -104,7 +107,7 @@ bool get_bytes(const std::string& url,
     CURL* curl = curl_easy_init();
     if (!curl) return false;
 
-    configure_common(curl, url, referer, timeout_sec, cancel);
+    configure_common(curl, url, referer, timeout_sec, cancel, false);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_bytes_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out_bytes);
 
