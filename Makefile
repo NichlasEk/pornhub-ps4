@@ -50,9 +50,14 @@ PKG_FILE    := $(CONTENT_ID).pkg
 export OO_PS4_TOOLCHAIN := $(OPENORBIS)
 export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT := 1
 
-.PHONY: all linux ps4 run clean clean-linux clean-ps4
+.PHONY: all linux ps4 deploy run clean clean-linux clean-ps4
 
 all: linux ps4
+
+PS4_IP      ?= 192.168.32.242
+
+deploy: ps4
+	python3 scripts/deploy_ps4.py $(PS4_IP) $(PKG_FILE)
 
 # ==================== LINUX ====================
 linux: $(LINUX_BIN)
