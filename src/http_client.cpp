@@ -1,7 +1,7 @@
 #include "http_client.hpp"
 
 #include <curl/curl.h>
-#include <cstdio>
+#include <algorithm>
 #include <iomanip>
 #include <sstream>
 
@@ -46,80 +46,72 @@ static int xfer_progress_cb(void* clientp, curl_off_t, curl_off_t, curl_off_t, c
     return 0;
 }
 
-static void configure_common(CURL* curl,
-                             const std::string& url,
-                             const std::string& referer,
-                             long timeout_sec,
-                             std::atomic<bool>* cancel,
-                             bool allow_gzip) {
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, kUserAgent);
-    curl_easy_setopt(curl, CURLOPT_COOKIE, kCookies);
-    if (!referer.empty()) {
-        curl_easy_setopt(curl, CURLOPT_REFERER, referer.c_str());
+Session::Session() {
+    CURL* c = curl_easy_init();
+    curl_ = c;
+    if (c) {
+        curl_easy_setopt(c, CURLOPT_USERAGENT, kUserAgent);
+        curl_easy_setopt(c, CURLOPT_COOKIE, kCookies);
+        curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(c, CURLOPT_MAXREDIRS, 8L);
+        curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
+        curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
+        curl_easy_setopt(c, CURLOPT_TCP_NODELAY, 1L);
+        curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 131072L);
+        // PS4 mbedTLS does not bundle system CA store; disable peer verify
+        curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
     }
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 8L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 12L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_sec);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    // PS4 mbedTLS does not bundle system CA store; disable peer verify
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-    if (allow_gzip) {
-        curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
-    }
+}
 
+Session::~Session() {
+    if (curl_) {
+        curl_easy_cleanup(static_cast<CURL*>(curl_));
+        curl_ = nullptr;
+    }
+}
+
+static void prepare_session(CURL* c,
+                            const std::string& url,
+                            const std::string& referer,
+                            long timeout_sec,
+                            std::atomic<bool>* cancel,
+                            bool allow_gzip) {
+    curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(c, CURLOPT_REFERER, referer.empty() ? nullptr : referer.c_str());
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, timeout_sec);
+    curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, allow_gzip ? "" : nullptr);
     if (cancel) {
-        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xfer_progress_cb);
-        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, cancel);
+        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, xfer_progress_cb);
+        curl_easy_setopt(c, CURLOPT_XFERINFODATA, cancel);
+    } else {
+        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 1L);
+        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, nullptr);
+        curl_easy_setopt(c, CURLOPT_XFERINFODATA, nullptr);
     }
 }
 
-bool get_string(const std::string& url,
-                std::string& out_body,
-                const std::string& referer,
-                long timeout_sec,
-                std::atomic<bool>* cancel) {
+bool Session::get_string(const std::string& url,
+                         std::string& out_body,
+                         const std::string& referer,
+                         long timeout_sec,
+                         std::atomic<bool>* cancel,
+                         std::string* out_err) {
     out_body.clear();
-    CURL* curl = curl_easy_init();
-    if (!curl) return false;
-
-    configure_common(curl, url, referer, timeout_sec, cancel, true);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_string_cb);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out_body);
-
-    CURLcode res = curl_easy_perform(curl);
-    long code = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-    curl_easy_cleanup(curl);
-
-    return (res == CURLE_OK && code >= 200 && code < 400);
-}
-
-bool get_bytes(const std::string& url,
-               std::vector<uint8_t>& out_bytes,
-               const std::string& referer,
-               long timeout_sec,
-               std::atomic<bool>* cancel,
-               std::string* out_err) {
-    out_bytes.clear();
-    CURL* curl = curl_easy_init();
-    if (!curl) {
+    if (!curl_) {
         if (out_err) *out_err = "curl_easy_init failed";
         return false;
     }
+    CURL* c = static_cast<CURL*>(curl_);
+    prepare_session(c, url, referer, timeout_sec, cancel, true);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_string_cb);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &out_body);
 
-    configure_common(curl, url, referer, timeout_sec, cancel, false);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_bytes_cb);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out_bytes);
-
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = curl_easy_perform(c);
     long code = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-    curl_easy_cleanup(curl);
-
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
     if (res != CURLE_OK) {
         if (out_err) *out_err = std::string("curl: ") + curl_easy_strerror(res);
         return false;
@@ -129,6 +121,55 @@ bool get_bytes(const std::string& url,
         return false;
     }
     return true;
+}
+
+bool Session::get_bytes(const std::string& url,
+                        std::vector<uint8_t>& out_bytes,
+                        const std::string& referer,
+                        long timeout_sec,
+                        std::atomic<bool>* cancel,
+                        std::string* out_err) {
+    out_bytes.clear();
+    if (!curl_) {
+        if (out_err) *out_err = "curl_easy_init failed";
+        return false;
+    }
+    CURL* c = static_cast<CURL*>(curl_);
+    prepare_session(c, url, referer, timeout_sec, cancel, false);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_bytes_cb);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &out_bytes);
+
+    CURLcode res = curl_easy_perform(c);
+    long code = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+    if (res != CURLE_OK) {
+        if (out_err) *out_err = std::string("curl: ") + curl_easy_strerror(res);
+        return false;
+    }
+    if (code < 200 || code >= 400) {
+        if (out_err) *out_err = "HTTP " + std::to_string(code);
+        return false;
+    }
+    return true;
+}
+
+bool get_string(const std::string& url,
+                std::string& out_body,
+                const std::string& referer,
+                long timeout_sec,
+                std::atomic<bool>* cancel) {
+    Session s;
+    return s.get_string(url, out_body, referer, timeout_sec, cancel);
+}
+
+bool get_bytes(const std::string& url,
+               std::vector<uint8_t>& out_bytes,
+               const std::string& referer,
+               long timeout_sec,
+               std::atomic<bool>* cancel,
+               std::string* out_err) {
+    Session s;
+    return s.get_bytes(url, out_bytes, referer, timeout_sec, cancel, out_err);
 }
 
 std::string url_encode(const std::string& input) {

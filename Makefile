@@ -13,7 +13,7 @@ LINUX_BIN   := $(LINUX_DIR)/pornhub_ps4
 LINUX_OBJS  := $(patsubst src/%.cpp,$(LINUX_DIR)/%.o,$(SRCS))
 LINUX_CXX   := g++
 LINUX_PKGS  := sdl2 SDL2_image SDL2_ttf libcurl libavformat libavcodec libswscale libswresample libavutil
-LINUX_CFLAGS:= -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter $(shell pkg-config --cflags $(LINUX_PKGS))
+LINUX_CFLAGS:= -std=c++17 -O3 -Wall -Wextra -Wno-unused-parameter $(shell pkg-config --cflags $(LINUX_PKGS))
 LINUX_LIBS  := $(shell pkg-config --libs $(LINUX_PKGS)) -lpthread
 
 # ---- PS4 PacBrew OpenOrbis target ----
@@ -24,7 +24,7 @@ PS4_CXX     := $(OPENORBIS)/bin/clang++
 PS4_LD      := $(OPENORBIS)/bin/ld.lld
 PS4_PKGCFG  := PKG_CONFIG_PATH=$(OPENORBIS)/usr/lib/pkgconfig $(OPENORBIS)/usr/bin/openorbis-pkg-config
 
-PS4_CFLAGS  := --target=x86_64-pc-freebsd12-elf -std=c++17 -O2 -fPIC -funwind-tables -c \
+PS4_CFLAGS  := --target=x86_64-pc-freebsd12-elf -std=c++17 -O3 -fPIC -funwind-tables -c \
                -D__PS4__ -D__OPENORBIS__ -D__ORBIS__ -DPS4 -D__BSD_VISIBLE -D_BSD_SOURCE \
                -isysroot $(OPENORBIS) -isystem $(OPENORBIS)/include -isystem $(OPENORBIS)/include/c++/v1 \
                -I$(OPENORBIS)/usr/include -I$(OPENORBIS)/usr/include/SDL2 \

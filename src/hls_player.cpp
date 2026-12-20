@@ -137,7 +137,7 @@ void HlsPlayer::seek_relative(double delta_sec) {
     if (dur > 0.0 && target > dur - 2.0) target = std::max(0.0, dur - 2.0);
     scrub_target_.store(target);
     scrub_active_.store(true);
-    scrub_commit_at_ms_ = SDL_GetTicks() + 350;
+    scrub_commit_at_ms_ = SDL_GetTicks() + 250;
 }
 
 void HlsPlayer::seek_to(double target_sec) {
@@ -169,7 +169,8 @@ void HlsPlayer::adjust_volume(float delta) {
     volume_.store(v);
 }
 
-bool HlsPlayer::load_playlist(const std::string& master_url,
+bool HlsPlayer::load_playlist(void* session_ptr,
+                              const std::string& master_url,
                               std::vector<Segment>& out_segs,
                               std::string& out_init_url,
                               double& out_dur) {
@@ -177,8 +178,9 @@ bool HlsPlayer::load_playlist(const std::string& master_url,
     out_init_url.clear();
     out_dur = 0.0;
 
+    auto* session = static_cast<http::Session*>(session_ptr);
     std::string body;
-    if (!http::get_string(master_url, body, "https://www.pornhub.com/", 15, &stop_flag_)) {
+    if (!session->get_string(master_url, body, "https://www.pornhub.com/", 15, &stop_flag_)) {
         return false;
     }
 
@@ -199,7 +201,7 @@ bool HlsPlayer::load_playlist(const std::string& master_url,
         }
         if (chosen.empty()) return false;
         media_url = resolve_url(master_url, chosen);
-        if (!http::get_string(media_url, media_body, "https://www.pornhub.com/", 15, &stop_flag_)) {
+        if (!session->get_string(media_url, media_body, "https://www.pornhub.com/", 15, &stop_flag_)) {
             return false;
         }
     }
@@ -247,6 +249,7 @@ namespace {
 // single persistent Keep-Alive CURL handle and feeds bytes into a bounded
 // queue as they arrive — zero wait for full 4-6 MB segments!
 struct HlsStreamReader {
+    CURL* curl = nullptr; // borrowed persistent Keep-Alive handle (reuses TCP+TLS across seeks!)
     const std::vector<HlsPlayer::Segment>* segs = nullptr;
     size_t start_idx = 0;
     const std::vector<uint8_t>* init_data = nullptr;
@@ -354,7 +357,11 @@ struct HlsStreamReader {
     }
 
     void download_loop() {
-        CURL* curl = curl_easy_init();
+        bool owned_curl = false;
+        if (!curl) {
+            curl = curl_easy_init();
+            owned_curl = true;
+        }
         if (!curl) {
             std::lock_guard<std::mutex> lk(mtx);
             last_err = "curl_easy_init failed";
@@ -370,12 +377,13 @@ struct HlsStreamReader {
         curl_easy_setopt(curl, CURLOPT_REFERER, "https://www.pornhub.com/");
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
         curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 8L);
-        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 12L);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
         curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+        curl_easy_setopt(curl, CURLOPT_TCP_NODELAY, 1L);
         curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 131072L);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, this);
@@ -398,7 +406,10 @@ struct HlsStreamReader {
             }
         }
 
-        curl_easy_cleanup(curl);
+        if (owned_curl) {
+            curl_easy_cleanup(curl);
+            curl = nullptr;
+        }
         {
             std::lock_guard<std::mutex> lk(mtx);
             eof = true;
@@ -415,17 +426,15 @@ int avio_read_cb(void* opaque, uint8_t* buf, int buf_size) {
 
 } // namespace
 
-bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start_idx,
+bool HlsPlayer::play_from_segment(void* curl_handle, const std::vector<Segment>& segs, size_t start_idx,
                                   double skip_within_seg,
                                   const std::vector<uint8_t>& init_data, std::string& out_err) {
     if (start_idx >= segs.size()) { out_err = "invalid segment index"; return false; }
 
     bool is_fmp4 = !init_data.empty();
-    plog("play_from_segment: start_idx=" + std::to_string(start_idx) +
-         " total_segs=" + std::to_string(segs.size()) +
-         " fmp4=" + std::to_string(is_fmp4 ? 1 : 0));
 
     HlsStreamReader reader;
+    reader.curl = static_cast<CURL*>(curl_handle);
     reader.segs = &segs;
     reader.start_idx = start_idx;
     reader.init_data = &init_data;
@@ -448,11 +457,11 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
     AVFormatContext* fmt_ctx = avformat_alloc_context();
     fmt_ctx->pb = avio_ctx;
     fmt_ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
-    fmt_ctx->probesize = 512 * 1024;
-    fmt_ctx->max_analyze_duration = 1500000;
+    // fMP4 has moov right at byte 0 (1 KB), so 128 KB probe is instant (<5ms)!
+    fmt_ctx->probesize = is_fmp4 ? (128 * 1024) : (512 * 1024);
+    fmt_ctx->max_analyze_duration = is_fmp4 ? 500000 : 1500000;
 
     set_status("Opening stream...");
-    plog("play_from_segment: avformat_open_input");
     const AVInputFormat* in_fmt = is_fmp4 ? nullptr : av_find_input_format("mpegts");
     int r_open = avformat_open_input(&fmt_ctx, nullptr, in_fmt, nullptr);
     if (r_open < 0) {
@@ -465,7 +474,6 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
     }
 
     set_status("Probing stream...");
-    plog("play_from_segment: avformat_find_stream_info");
     int r_info = avformat_find_stream_info(fmt_ctx, nullptr);
     if (r_info < 0) {
         out_err = "avformat_find_stream_info failed (" + std::to_string(r_info) + ")";
@@ -483,9 +491,6 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
         if (type == AVMEDIA_TYPE_VIDEO && video_idx < 0) video_idx = static_cast<int>(i);
         if (type == AVMEDIA_TYPE_AUDIO && audio_idx < 0) audio_idx = static_cast<int>(i);
     }
-
-    plog("play_from_segment: video_idx=" + std::to_string(video_idx) +
-         " audio_idx=" + std::to_string(audio_idx));
 
     if (video_idx < 0) {
         out_err = "no video stream found";
@@ -790,26 +795,24 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
 }
 
 void HlsPlayer::worker_thread(std::string hls_url, double start_sec) {
-    plog("=== play: " + hls_url);
+    http::Session playlist_session;
     std::vector<Segment> segs;
     std::string init_url;
     double total_dur = 0.0;
-    if (!load_playlist(hls_url, segs, init_url, total_dur)) {
-        plog("load_playlist failed");
+    if (!load_playlist(&playlist_session, hls_url, segs, init_url, total_dur)) {
+        plog("load_playlist failed: " + hls_url);
         if (!stop_flag_.load()) {
             state_.store(State::Error);
             set_status("Failed to load HLS stream");
         }
         return;
     }
-    plog("load_playlist ok: " + std::to_string(segs.size()) + " segs, dur=" +
-         std::to_string(total_dur) + (init_url.empty() ? " (mpegts)" : " (fmp4)"));
 
     std::vector<uint8_t> init_data;
     if (!init_url.empty()) {
-        set_status("Downloading fMP4 init...");
+        set_status("Loading stream...");
         std::string ierr;
-        if (!http::get_bytes(init_url, init_data, "https://www.pornhub.com/", 20, &stop_flag_, &ierr)) {
+        if (!playlist_session.get_bytes(init_url, init_data, "https://www.pornhub.com/", 20, &stop_flag_, &ierr)) {
             plog("init segment download failed: " + ierr);
             if (!stop_flag_.load()) {
                 state_.store(State::Error);
@@ -817,8 +820,10 @@ void HlsPlayer::worker_thread(std::string hls_url, double start_sec) {
             }
             return;
         }
-        plog("init segment ok: " + std::to_string(init_data.size()) + " bytes");
     }
+
+    // Persistent Keep-Alive CURL handle reused across ALL segments & ALL seeks!
+    CURL* stream_curl = curl_easy_init();
 
     duration_.store(total_dur);
     double target = start_sec;
@@ -842,7 +847,7 @@ void HlsPlayer::worker_thread(std::string hls_url, double start_sec) {
         set_status(skip_in_seg > 0.35 ? "Seeking..." : "Buffering...");
 
         std::string play_err;
-        if (!play_from_segment(segs, seg_idx, skip_in_seg, init_data, play_err)) {
+        if (!play_from_segment(stream_curl, segs, seg_idx, skip_in_seg, init_data, play_err)) {
             if (seek_requested_.load() && !stop_flag_.load()) {
                 // Interrupted by a newer seek while opening/probing — jump straight to new target!
                 target = seek_target_.load();
@@ -865,6 +870,10 @@ void HlsPlayer::worker_thread(std::string hls_url, double start_sec) {
             set_status("Playback finished");
         }
         break;
+    }
+
+    if (stream_curl) {
+        curl_easy_cleanup(stream_curl);
     }
 }
 

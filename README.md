@@ -22,8 +22,10 @@ make run
 Requires PacBrew OpenOrbis installed at `/opt/pacbrew/ps4/openorbis` (or override `OPENORBIS=/path/to/openorbis`).
 ```bash
 make ps4
+# Build and upload directly to your PS4 via GoldHEN FTP (port 2121):
+make deploy PS4_IP=192.168.32.242
 ```
-Outputs `IV0000-PHUB00001_00-PORNHUBPS4000000.pkg` ready to install via GoldHEN Package Installer.
+Outputs `IV0001-PHUB00002_00-PHUB000020100000.pkg` ready to install via GoldHEN Package Installer.
 
 ### Both targets
 ```bash
@@ -38,7 +40,8 @@ make all
 | Select / Play / Pause | Cross (X) | Enter / Space |
 | Back / Exit Player | Circle (O) | Esc / Backspace |
 | Toggle Favorite | Square | F |
-| Search (Grid) / Quality (Player) | Triangle | S (Grid) / Q (Player) |
+| Search (Grid) / Switch Quality (Player) | Triangle | S (Grid) / Q (Player) |
 | Switch Tabs (Grid) / Seek ±60s (Player) | L1 / R1 | Q/E or `[`/`]` or Tab |
-| Prev / Next Page | L2 / R2 | PgUp / PgDn |
+| Prev / Next Page (Grid) / Prev / Next Video (Player) | L2 / R2 | PgUp / PgDn |
 | Seek ±15s (Player) | Left / Right | Left / Right |
+| Volume (Player) | Up / Down | Up / Down |

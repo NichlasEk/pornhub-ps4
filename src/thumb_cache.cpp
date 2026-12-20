@@ -87,6 +87,11 @@ void ThumbCache::pump_uploads(SDL_Renderer* renderer, int max_per_frame) {
 }
 
 void ThumbCache::worker_loop() {
+    // Persistent Keep-Alive HTTPS session per worker: reuses TCP+TLS across all thumbnails!
+    http::Session session;
+    std::vector<uint8_t> bytes;
+    bytes.reserve(32768);
+
     while (running_.load()) {
         std::string url;
         {
@@ -97,8 +102,7 @@ void ThumbCache::worker_loop() {
             req_queue_.pop_front();
         }
 
-        std::vector<uint8_t> bytes;
-        if (!http::get_bytes(url, bytes, "https://www.pornhub.com/", 12, nullptr)) {
+        if (!session.get_bytes(url, bytes, "https://www.pornhub.com/", 12, nullptr)) {
             continue;
         }
         if (!running_.load() || bytes.empty()) continue;

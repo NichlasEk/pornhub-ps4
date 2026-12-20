@@ -64,9 +64,9 @@ private:
     };
 
     void worker_thread(std::string hls_url, double start_sec);
-    bool load_playlist(const std::string& master_url, std::vector<Segment>& out_segs,
+    bool load_playlist(void* curl_handle, const std::string& master_url, std::vector<Segment>& out_segs,
                        std::string& out_init_url, double& out_dur);
-    bool play_from_segment(const std::vector<Segment>& segs, size_t start_idx,
+    bool play_from_segment(void* curl_handle, const std::vector<Segment>& segs, size_t start_idx,
                            double skip_within_seg,
                            const std::vector<uint8_t>& init_data, std::string& out_err);
 

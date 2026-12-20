@@ -49,7 +49,7 @@ bool App::init(SDL_Renderer* renderer) {
     }
 
     store_.load();
-    thumbs_.start(3);
+    thumbs_.start(4);
     switch_tab(Tab::Popular);
     return true;
 }
