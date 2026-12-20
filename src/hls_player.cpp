@@ -448,8 +448,8 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
     AVFormatContext* fmt_ctx = avformat_alloc_context();
     fmt_ctx->pb = avio_ctx;
     fmt_ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
-    fmt_ctx->probesize = 256 * 1024;
-    fmt_ctx->max_analyze_duration = 1000000;
+    fmt_ctx->probesize = 512 * 1024;
+    fmt_ctx->max_analyze_duration = 1500000;
 
     set_status("Opening stream...");
     plog("play_from_segment: avformat_open_input");
@@ -843,7 +843,12 @@ void HlsPlayer::worker_thread(std::string hls_url, double start_sec) {
 
         std::string play_err;
         if (!play_from_segment(segs, seg_idx, skip_in_seg, init_data, play_err)) {
-            if (!stop_flag_.load() && !seek_requested_.load()) {
+            if (seek_requested_.load() && !stop_flag_.load()) {
+                // Interrupted by a newer seek while opening/probing — jump straight to new target!
+                target = seek_target_.load();
+                continue;
+            }
+            if (!stop_flag_.load()) {
                 state_.store(State::Error);
                 set_status(play_err.empty() ? "Playback error" : ("Error: " + play_err));
             }
