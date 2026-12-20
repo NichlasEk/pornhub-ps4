@@ -1,36 +1,27 @@
 # Pornhub PS4
 
-Native C++17 homebrew Pornhub client for PlayStation 4 (PacBrew OpenOrbis) with a Linux desktop build target for fast local testing.
+Native C++17 homebrew Pornhub client for **PlayStation 4** (jailbroken / GoldHEN) built with PacBrew OpenOrbis, SDL2 (Piglet OpenGL ES 2.0), libcurl + mbedTLS, and FFmpeg — plus a native **Linux desktop** build target for fast local development.
 
 ## Features
 
-- **Browse Feeds**: Popular, Latest, Top Rated, and 22 Categories with 4-column thumbnail grid and pagination
-- **Search**: Built-in DualShock 4 / Keyboard On-Screen Keyboard (OSK)
-- **Direct HLS Video Playback**: Custom `libcurl` + `mbedtls` HLS segment fetcher with background prefetching + FFmpeg (`libavformat`/`libavcodec`/`libswscale`/`libswresample`) + SDL2 YUV/Audio rendering
-- **Quality Switching & Seeking**: Switch between available HLS qualities (`1080p`/`720p`/`480p`/`240p`) on the fly, seek ±15s / ±60s
-- **Favorites & Watch History**: Persisted locally (`/data/pornhub_ps4/` on PS4, `./data/` on Linux)
+- **6-Core PS4 Jaguar Pipeline** (`scePthreadSetaffinity`):
+  - **Core 0**: 60 Hz VSync UI + Piglet OpenGL ES 2.0 GPU rendering + VSync-locked video frame presenter
+  - **Core 1**: Persistent Keep-Alive HTTPS/mbedTLS HLS streaming into a 4 MB ring buffer
+  - **Core 2**: MPEG-TS / fMP4 demuxer (`av_read_frame`) feeding separate video & audio packet queues
+  - **Core 3**: Dedicated AAC audio decoder + Swr resampler + volume control
+  - **Core 4**: Dedicated H.264 video decoder feeding an 8-frame YUV420P lookahead buffer (smooth **720p** default on PS4!)
+  - **Core 5**: Keep-Alive background thumbnail workers (automatically paused during playback)
+- **Full HLS Support**: Handles both MPEG-TS (`.ts`) and fMP4 (`#EXT-X-MAP` + `.m4s`) CDN streams seamlessly
+- **Browse & Discover**: Popular, Latest, Top Rated, and 22 Categories with 4-column thumbnail grid and pagination
+- **Built-in Search**: DualShock 4 + Keyboard On-Screen Keyboard (OSK)
+- **Responsive Playback Controls**: Debounced visual scrubber with sub-segment seeking, quality switching (`1080p` / `720p` / `480p` / `240p`), volume control, and instant prev/next video
+- **Favorites & Watch History**: Saved locally in `/data/pornhub_ps4/` on PS4 (`./data/` on Linux)
 
-## Building
+## Installation (PS4)
 
-### Linux (local test build)
-```bash
-make linux
-make run
-```
-
-### PS4 (`.pkg` via PacBrew OpenOrbis)
-Requires PacBrew OpenOrbis installed at `/opt/pacbrew/ps4/openorbis` (or override `OPENORBIS=/path/to/openorbis`).
-```bash
-make ps4
-# Build and upload directly to your PS4 via GoldHEN FTP (port 2121):
-make deploy PS4_IP=192.168.32.242
-```
-Outputs `IV0001-PHUB00002_00-PHUB000020100000.pkg` ready to install via GoldHEN Package Installer.
-
-### Both targets
-```bash
-make all
-```
+1. Download `IV0001-PHUB00002_00-PHUB000020100000.pkg` from the [Releases](https://github.com/NichlasEk/pornhub-ps4/releases) page.
+2. Copy the `.pkg` to a USB drive or upload to `/data/pkg/` via GoldHEN FTP (port `2121`).
+3. Install via **GoldHEN → Debug Settings → Package Installer**.
 
 ## Controls
 
@@ -45,3 +36,24 @@ make all
 | Prev / Next Page (Grid) / Prev / Next Video (Player) | L2 / R2 | PgUp / PgDn |
 | Seek ±15s (Player) | Left / Right | Left / Right |
 | Volume (Player) | Up / Down | Up / Down |
+
+## Building from Source
+
+### PS4 (`.pkg` via PacBrew OpenOrbis)
+Requires [PacBrew OpenOrbis](https://github.com/PacBrew/pacbrew-packages) installed at `/opt/pacbrew/ps4/openorbis` (or override `OPENORBIS=/path/to/openorbis`).
+```bash
+make ps4
+# Build and upload directly to your PS4 via GoldHEN FTP (port 2121):
+make deploy PS4_IP=<your-ps4-ip>
+```
+
+### Linux (local test build)
+Requires `sdl2`, `SDL2_image`, `SDL2_ttf`, `libcurl`, and `ffmpeg` (`libavformat`, `libavcodec`, `libswscale`, `libswresample`, `libavutil`).
+```bash
+make linux
+make run
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

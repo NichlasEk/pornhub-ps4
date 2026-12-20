@@ -54,7 +54,7 @@ export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT := 1
 
 all: linux ps4
 
-PS4_IP      ?= 192.168.32.242
+PS4_IP      ?= 192.168.1.100
 
 deploy: ps4
 	python3 scripts/deploy_ps4.py $(PS4_IP) $(PKG_FILE)
