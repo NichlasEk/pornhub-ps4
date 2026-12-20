@@ -480,9 +480,9 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
     AVCodecContext* vctx = avcodec_alloc_context3(vcodec);
     avcodec_parameters_to_context(vctx, vpar);
 #ifdef __PS4__
-    // Fast H.264 on Jaguar (slice threading is deadlock-free on OpenOrbis)
-    vctx->thread_type = FF_THREAD_SLICE;
-    vctx->thread_count = 3;
+    // Single-threaded H.264 on PS4 (OpenOrbis deadlocks in avcodec_open2 with thread_count > 1;
+    // single Jaguar core already decodes at ~6.5ms/frame = 135fps!)
+    vctx->thread_count = 1;
     vctx->flags2 |= AV_CODEC_FLAG2_FAST;
     vctx->skip_loop_filter = AVDISCARD_NONREF;
 #else
