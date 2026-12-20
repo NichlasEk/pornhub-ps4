@@ -145,8 +145,10 @@ void HlsPlayer::seek_to(double target_sec) {
 
 bool HlsPlayer::load_playlist(const std::string& master_url,
                               std::vector<Segment>& out_segs,
+                              std::string& out_init_url,
                               double& out_dur) {
     out_segs.clear();
+    out_init_url.clear();
     out_dur = 0.0;
 
     std::string body;
@@ -176,7 +178,7 @@ bool HlsPlayer::load_playlist(const std::string& master_url,
         }
     }
 
-    // Parse #EXTINF + segment lines
+    // Parse #EXT-X-MAP (for fMP4 .m4s HLS) + #EXTINF + segment lines
     std::istringstream iss(media_body);
     std::string line;
     double next_dur = 0.0;
@@ -185,7 +187,16 @@ bool HlsPlayer::load_playlist(const std::string& master_url,
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' '))
             line.pop_back();
         if (line.empty()) continue;
-        if (line.rfind("#EXTINF:", 0) == 0) {
+        if (line.rfind("#EXT-X-MAP:", 0) == 0) {
+            size_t u = line.find("URI=\"");
+            if (u != std::string::npos) {
+                u += 5;
+                size_t ue = line.find('"', u);
+                if (ue != std::string::npos) {
+                    out_init_url = resolve_url(media_url, line.substr(u, ue - u));
+                }
+            }
+        } else if (line.rfind("#EXTINF:", 0) == 0) {
             next_dur = std::atof(line.c_str() + 8);
         } else if (line[0] != '#') {
             Segment seg;
@@ -304,11 +315,14 @@ int avio_read_cb(void* opaque, uint8_t* buf, int buf_size) {
 
 } // namespace
 
-bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start_idx, std::string& out_err) {
+bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start_idx,
+                                  const std::vector<uint8_t>& init_data, std::string& out_err) {
     if (start_idx >= segs.size()) { out_err = "invalid segment index"; return false; }
 
+    bool is_fmp4 = !init_data.empty();
     plog("play_from_segment: start_idx=" + std::to_string(start_idx) +
-         " total_segs=" + std::to_string(segs.size()));
+         " total_segs=" + std::to_string(segs.size()) +
+         " fmp4=" + std::to_string(is_fmp4 ? 1 : 0));
 
     HlsMemReader reader;
     reader.segs = &segs;
@@ -322,6 +336,16 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
         out_err = reader.last_err.empty() ? "initial segment download failed" : reader.last_err;
         plog("play_from_segment: " + out_err);
         return false;
+    }
+
+    // For fMP4 HLS (#EXT-X-MAP), prepend the init-v1-a1.mp4 (ftyp+moov) header before segment 0
+    if (is_fmp4) {
+        std::vector<uint8_t> combined;
+        combined.reserve(init_data.size() + reader.cur_buf.size());
+        combined.insert(combined.end(), init_data.begin(), init_data.end());
+        combined.insert(combined.end(), reader.cur_buf.begin(), reader.cur_buf.end());
+        reader.cur_buf.swap(combined);
+        reader.cur_pos = 0;
     }
 
     constexpr int kAvioBufSize = 32768;
@@ -344,8 +368,8 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
 
     set_status("Opening stream...");
     plog("play_from_segment: avformat_open_input");
-    const AVInputFormat* ts_fmt = av_find_input_format("mpegts");
-    int r_open = avformat_open_input(&fmt_ctx, nullptr, ts_fmt, nullptr);
+    const AVInputFormat* in_fmt = is_fmp4 ? nullptr : av_find_input_format("mpegts");
+    int r_open = avformat_open_input(&fmt_ctx, nullptr, in_fmt, nullptr);
     if (r_open < 0) {
         out_err = "avformat_open_input failed (" + std::to_string(r_open) + ")";
         plog("play_from_segment: " + out_err);
@@ -610,8 +634,9 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
 void HlsPlayer::worker_thread(std::string hls_url, double start_sec) {
     plog("=== play: " + hls_url);
     std::vector<Segment> segs;
+    std::string init_url;
     double total_dur = 0.0;
-    if (!load_playlist(hls_url, segs, total_dur)) {
+    if (!load_playlist(hls_url, segs, init_url, total_dur)) {
         plog("load_playlist failed");
         if (!stop_flag_.load()) {
             state_.store(State::Error);
@@ -619,7 +644,23 @@ void HlsPlayer::worker_thread(std::string hls_url, double start_sec) {
         }
         return;
     }
-    plog("load_playlist ok: " + std::to_string(segs.size()) + " segs, dur=" + std::to_string(total_dur));
+    plog("load_playlist ok: " + std::to_string(segs.size()) + " segs, dur=" +
+         std::to_string(total_dur) + (init_url.empty() ? " (mpegts)" : " (fmp4)"));
+
+    std::vector<uint8_t> init_data;
+    if (!init_url.empty()) {
+        set_status("Downloading fMP4 init...");
+        std::string ierr;
+        if (!http::get_bytes(init_url, init_data, "https://www.pornhub.com/", 20, &stop_flag_, &ierr)) {
+            plog("init segment download failed: " + ierr);
+            if (!stop_flag_.load()) {
+                state_.store(State::Error);
+                set_status("Error: init segment failed (" + ierr + ")");
+            }
+            return;
+        }
+        plog("init segment ok: " + std::to_string(init_data.size()) + " bytes");
+    }
 
     duration_.store(total_dur);
     double target = start_sec;
@@ -642,7 +683,7 @@ void HlsPlayer::worker_thread(std::string hls_url, double start_sec) {
         set_status("Buffering...");
 
         std::string play_err;
-        if (!play_from_segment(segs, seg_idx, play_err)) {
+        if (!play_from_segment(segs, seg_idx, init_data, play_err)) {
             if (!stop_flag_.load() && !seek_requested_.load()) {
                 state_.store(State::Error);
                 set_status(play_err.empty() ? "Playback error" : ("Error: " + play_err));
