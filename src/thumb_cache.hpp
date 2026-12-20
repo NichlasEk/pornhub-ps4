@@ -28,6 +28,9 @@ public:
     // Clear texture cache & pending downloads (e.g. when switching tabs)
     void clear();
 
+    // Drop pending downloads without destroying cached GPU textures (e.g. when starting video playback)
+    void cancel_pending();
+
 private:
     struct PendingUpload {
         std::string url;

@@ -26,6 +26,14 @@ void ThumbCache::stop() {
     clear();
 }
 
+void ThumbCache::cancel_pending() {
+    std::lock_guard<std::mutex> lk(req_mtx_);
+    for (const auto& url : req_queue_) {
+        requested_.erase(url);
+    }
+    req_queue_.clear();
+}
+
 void ThumbCache::clear() {
     {
         std::lock_guard<std::mutex> lk(req_mtx_);

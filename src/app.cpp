@@ -49,7 +49,7 @@ bool App::init(SDL_Renderer* renderer) {
     }
 
     store_.load();
-    thumbs_.start(4);
+    thumbs_.start(2);
     switch_tab(Tab::Popular);
     return true;
 }
@@ -159,6 +159,7 @@ void App::start_fetch_feed() {
 
 void App::open_video(const pornhub::VideoItem& item) {
     close_player();
+    thumbs_.cancel_pending();
     screen_ = Screen::Player;
     current_video_item_ = item;
     current_details_ = pornhub::VideoDetails{};
@@ -518,11 +519,12 @@ void App::update() {
             details_loading_ = false;
             if (details_ok_ && !pending_details_.qualities.empty()) {
                 current_details_ = std::move(pending_details_);
-                // Default to 720p on PS4 (480p took only 8.4ms/frame out of 33ms!), best on Linux
+                // Default to 480p on PS4 (locked 29.97fps @ 8.4ms/frame, instant start & seek);
+                // press Triangle anytime to switch up to 720p/1080p!
                 quality_idx_ = 0;
 #ifdef __PS4__
                 for (size_t i = 0; i < current_details_.qualities.size(); ++i) {
-                    if (current_details_.qualities[i].height <= 720) {
+                    if (current_details_.qualities[i].height <= 480) {
                         quality_idx_ = static_cast<int>(i);
                         break;
                     }
