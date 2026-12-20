@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -213,104 +214,174 @@ bool HlsPlayer::load_playlist(const std::string& master_url,
     return !out_segs.empty();
 }
 
+#include <curl/curl.h>
+
 namespace {
 
-struct HlsMemReader {
+// Streaming HLS reader: downloads segments in a background thread using a
+// single persistent Keep-Alive CURL handle and feeds bytes into a bounded
+// queue as they arrive — zero wait for full 4-6 MB segments!
+struct HlsStreamReader {
     const std::vector<HlsPlayer::Segment>* segs = nullptr;
-    size_t cur_idx = 0;
-    std::vector<uint8_t> cur_buf;
-    size_t cur_pos = 0;
-
-    // Prefetch next segment on a tiny thread
-    std::thread prefetch_thread;
-    std::vector<uint8_t> next_buf;
-    size_t next_idx = static_cast<size_t>(-1);
-    bool next_ok = false;
+    size_t start_idx = 0;
+    const std::vector<uint8_t>* init_data = nullptr;
 
     std::atomic<bool>* stop_flag = nullptr;
     std::atomic<bool>* seek_flag = nullptr;
-    std::atomic<bool> local_cancel{false};
-    bool allow_prefetch = false;
 
-    void start_prefetch(size_t idx) {
-        if (!allow_prefetch) return;
-        join_prefetch();
-        if (idx >= segs->size() || stop_flag->load() || seek_flag->load()) return;
-        next_idx = idx;
-        next_ok = false;
-        next_buf.clear();
-        local_cancel.store(false);
-        std::string url = (*segs)[idx].url;
-        prefetch_thread = std::thread([this, url]() {
-            next_ok = http::get_bytes(url, next_buf, "https://www.pornhub.com/", 30, &local_cancel);
-        });
+    std::mutex mtx;
+    std::condition_variable cv_data;
+    std::condition_variable cv_space;
+    std::vector<uint8_t> ring;
+    size_t rpos = 0;
+    size_t wpos = 0;
+    size_t count = 0;
+    bool eof = false;
+    std::string last_err;
+
+    static constexpr size_t kRingCap = 4 * 1024 * 1024; // 4 MB streaming buffer
+    std::thread dl_thread;
+
+    HlsStreamReader() : ring(kRingCap) {}
+
+    ~HlsStreamReader() {
+        stop();
     }
 
-    void join_prefetch() {
-        if (prefetch_thread.joinable()) {
-            prefetch_thread.join();
+    void start() {
+        if (init_data && !init_data->empty()) {
+            push_bytes(init_data->data(), init_data->size());
+        }
+        dl_thread = std::thread(&HlsStreamReader::download_loop, this);
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            eof = true;
+        }
+        cv_data.notify_all();
+        cv_space.notify_all();
+        if (dl_thread.joinable()) {
+            dl_thread.join();
         }
     }
 
-    void abort_prefetch() {
-        local_cancel.store(true);
-        join_prefetch();
+    bool cancelled() const {
+        return (stop_flag && stop_flag->load(std::memory_order_relaxed)) ||
+               (seek_flag && seek_flag->load(std::memory_order_relaxed));
     }
 
-    ~HlsMemReader() {
-        abort_prefetch();
+    bool push_bytes(const uint8_t* data, size_t len) {
+        size_t off = 0;
+        while (off < len) {
+            std::unique_lock<std::mutex> lk(mtx);
+            cv_space.wait(lk, [&]() { return count < kRingCap || eof || cancelled(); });
+            if (eof || cancelled()) return false;
+            size_t avail = kRingCap - count;
+            size_t chunk = std::min(avail, len - off);
+            size_t first = std::min(chunk, kRingCap - wpos);
+            std::memcpy(ring.data() + wpos, data + off, first);
+            if (chunk > first) {
+                std::memcpy(ring.data(), data + off + first, chunk - first);
+            }
+            wpos = (wpos + chunk) % kRingCap;
+            count += chunk;
+            off += chunk;
+            cv_data.notify_one();
+        }
+        return true;
     }
 
-    std::string last_err;
+    int read_bytes(uint8_t* dst, int max_len) {
+        std::unique_lock<std::mutex> lk(mtx);
+        cv_data.wait(lk, [&]() { return count > 0 || eof || cancelled(); });
+        if (count == 0) {
+            return AVERROR_EOF;
+        }
+        size_t chunk = std::min(count, static_cast<size_t>(max_len));
+        size_t first = std::min(chunk, kRingCap - rpos);
+        std::memcpy(dst, ring.data() + rpos, first);
+        if (chunk > first) {
+            std::memcpy(dst + first, ring.data(), chunk - first);
+        }
+        rpos = (rpos + chunk) % kRingCap;
+        count -= chunk;
+        cv_space.notify_one();
+        return static_cast<int>(chunk);
+    }
 
-    bool load_next_segment() {
-        if (cur_idx >= segs->size()) return false;
-        if (stop_flag->load() || seek_flag->load()) return false;
+    static size_t curl_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
+        auto* self = static_cast<HlsStreamReader*>(userdata);
+        size_t total = size * nmemb;
+        if (self->cancelled()) return 0;
+        if (!self->push_bytes(reinterpret_cast<const uint8_t*>(ptr), total)) return 0;
+        return total;
+    }
 
-        if (next_idx == cur_idx) {
-            join_prefetch();
-            if (next_ok && !next_buf.empty()) {
-                cur_buf.swap(next_buf);
-                next_buf.clear();
-                next_idx = static_cast<size_t>(-1);
-                cur_pos = 0;
-                ++cur_idx;
-                start_prefetch(cur_idx);
-                return true;
+    static int curl_xfer_cb(void* clientp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+        auto* self = static_cast<HlsStreamReader*>(clientp);
+        return self->cancelled() ? 1 : 0;
+    }
+
+    void download_loop() {
+        CURL* curl = curl_easy_init();
+        if (!curl) {
+            std::lock_guard<std::mutex> lk(mtx);
+            last_err = "curl_easy_init failed";
+            eof = true;
+            cv_data.notify_all();
+            return;
+        }
+
+        curl_easy_setopt(curl, CURLOPT_USERAGENT,
+                         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                         "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+        curl_easy_setopt(curl, CURLOPT_COOKIE, "age_verified=1; accessAgeDisclaimerPH=1");
+        curl_easy_setopt(curl, CURLOPT_REFERER, "https://www.pornhub.com/");
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 8L);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 12L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+        curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+        curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 131072L);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, this);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curl_xfer_cb);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, this);
+
+        for (size_t idx = start_idx; idx < segs->size() && !cancelled(); ++idx) {
+            curl_easy_setopt(curl, CURLOPT_URL, (*segs)[idx].url.c_str());
+            CURLcode res = curl_easy_perform(curl);
+            long code = 0;
+            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+            if (cancelled()) break;
+            if (res != CURLE_OK || code < 200 || code >= 400) {
+                std::lock_guard<std::mutex> lk(mtx);
+                last_err = "seg " + std::to_string(idx) + " failed (" +
+                           (res != CURLE_OK ? curl_easy_strerror(res) : ("HTTP " + std::to_string(code))) + ")";
+                plog("stream: " + last_err);
+                break;
             }
         }
 
-        cur_buf.clear();
-        cur_pos = 0;
-        std::string herr;
-        if (!http::get_bytes((*segs)[cur_idx].url, cur_buf, "https://www.pornhub.com/", 30, stop_flag, &herr)) {
-            last_err = "seg " + std::to_string(cur_idx) + " download failed (" + herr + ")";
-            plog("load_next_segment: " + last_err);
-            return false;
+        curl_easy_cleanup(curl);
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            eof = true;
         }
-        plog("load_next_segment: downloaded seg " + std::to_string(cur_idx) +
-             " (" + std::to_string(cur_buf.size()) + " bytes)");
-        ++cur_idx;
-        start_prefetch(cur_idx);
-        return !cur_buf.empty();
+        cv_data.notify_all();
     }
 };
 
 int avio_read_cb(void* opaque, uint8_t* buf, int buf_size) {
-    auto* r = static_cast<HlsMemReader*>(opaque);
-    if (r->stop_flag->load() || r->seek_flag->load()) {
-        return AVERROR_EOF;
-    }
-    while (r->cur_pos >= r->cur_buf.size()) {
-        if (!r->load_next_segment()) {
-            return AVERROR_EOF;
-        }
-    }
-    size_t avail = r->cur_buf.size() - r->cur_pos;
-    size_t to_copy = std::min(avail, static_cast<size_t>(buf_size));
-    std::memcpy(buf, r->cur_buf.data() + r->cur_pos, to_copy);
-    r->cur_pos += to_copy;
-    return static_cast<int>(to_copy);
+    auto* r = static_cast<HlsStreamReader*>(opaque);
+    if (r->cancelled()) return AVERROR_EOF;
+    return r->read_bytes(buf, buf_size);
 }
 
 } // namespace
@@ -324,29 +395,13 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
          " total_segs=" + std::to_string(segs.size()) +
          " fmp4=" + std::to_string(is_fmp4 ? 1 : 0));
 
-    HlsMemReader reader;
+    HlsStreamReader reader;
     reader.segs = &segs;
-    reader.cur_idx = start_idx;
+    reader.start_idx = start_idx;
+    reader.init_data = &init_data;
     reader.stop_flag = &stop_flag_;
     reader.seek_flag = &seek_requested_;
-    reader.allow_prefetch = false;
-
-    set_status("Downloading segment...");
-    if (!reader.load_next_segment()) {
-        out_err = reader.last_err.empty() ? "initial segment download failed" : reader.last_err;
-        plog("play_from_segment: " + out_err);
-        return false;
-    }
-
-    // For fMP4 HLS (#EXT-X-MAP), prepend the init-v1-a1.mp4 (ftyp+moov) header before segment 0
-    if (is_fmp4) {
-        std::vector<uint8_t> combined;
-        combined.reserve(init_data.size() + reader.cur_buf.size());
-        combined.insert(combined.end(), init_data.begin(), init_data.end());
-        combined.insert(combined.end(), reader.cur_buf.begin(), reader.cur_buf.end());
-        reader.cur_buf.swap(combined);
-        reader.cur_pos = 0;
-    }
+    reader.start();
 
     constexpr int kAvioBufSize = 32768;
     uint8_t* avio_buf = static_cast<uint8_t*>(av_malloc(kAvioBufSize));
@@ -425,8 +480,10 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
     AVCodecContext* vctx = avcodec_alloc_context3(vcodec);
     avcodec_parameters_to_context(vctx, vpar);
 #ifdef __PS4__
-    // Single-threaded H.264 avoids OpenOrbis pthread_cond deadlocks in FFmpeg
+    // Fast single-threaded H.264 on Jaguar (avoids OpenOrbis pthread_cond deadlocks)
     vctx->thread_count = 1;
+    vctx->flags2 |= AV_CODEC_FLAG2_FAST;
+    vctx->skip_loop_filter = AVDISCARD_NONREF;
 #else
     vctx->thread_count = 4;
 #endif
@@ -440,10 +497,6 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
         avio_context_free(&avio_ctx);
         return false;
     }
-
-    // Now safe to prefetch next segment in background
-    reader.allow_prefetch = true;
-    reader.start_prefetch(reader.cur_idx);
 
     // Open audio codec (optional)
     AVCodecContext* actx = nullptr;
@@ -527,22 +580,26 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
                     int h = frame->height;
                     if (w <= 0 || h <= 0) continue;
 
-                    if (!sws || w != sws_w || h != sws_h || frame->format != sws_fmt) {
-                        if (sws) sws_freeContext(sws);
-                        sws = sws_getContext(w, h, static_cast<AVPixelFormat>(frame->format),
-                                             w, h, AV_PIX_FMT_YUV420P,
-                                             SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
-                        sws_w = w;
-                        sws_h = h;
-                        sws_fmt = static_cast<AVPixelFormat>(frame->format);
-                        int needed = av_image_get_buffer_size(AV_PIX_FMT_YUV420P, w, h, 1);
-                        yuv_buf.resize(static_cast<size_t>(needed));
-                        av_image_fill_arrays(yuv_frame->data, yuv_frame->linesize,
-                                             yuv_buf.data(), AV_PIX_FMT_YUV420P, w, h, 1);
+                    // Zero-copy fast path when decoder outputs YUV420P directly (99.9% of H.264)
+                    AVFrame* src_yuv = frame;
+                    if (frame->format != AV_PIX_FMT_YUV420P) {
+                        if (!sws || w != sws_w || h != sws_h || frame->format != sws_fmt) {
+                            if (sws) sws_freeContext(sws);
+                            sws = sws_getContext(w, h, static_cast<AVPixelFormat>(frame->format),
+                                                 w, h, AV_PIX_FMT_YUV420P,
+                                                 SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+                            sws_w = w;
+                            sws_h = h;
+                            sws_fmt = static_cast<AVPixelFormat>(frame->format);
+                            int needed = av_image_get_buffer_size(AV_PIX_FMT_YUV420P, w, h, 1);
+                            yuv_buf.resize(static_cast<size_t>(needed));
+                            av_image_fill_arrays(yuv_frame->data, yuv_frame->linesize,
+                                                 yuv_buf.data(), AV_PIX_FMT_YUV420P, w, h, 1);
+                        }
+                        sws_scale(sws, frame->data, frame->linesize, 0, h,
+                                  yuv_frame->data, yuv_frame->linesize);
+                        src_yuv = yuv_frame;
                     }
-
-                    sws_scale(sws, frame->data, frame->linesize, 0, h,
-                              yuv_frame->data, yuv_frame->linesize);
 
                     // Compute PTS and pace video
                     int64_t pts = frame->best_effort_timestamp;
@@ -576,15 +633,24 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
                         latest_frame_.y.resize(y_sz);
                         latest_frame_.u.resize(uv_sz);
                         latest_frame_.v.resize(uv_sz);
-                        for (int r = 0; r < h; ++r) {
-                            std::memcpy(latest_frame_.y.data() + r * w,
-                                        yuv_frame->data[0] + r * yuv_frame->linesize[0], w);
+                        if (src_yuv->linesize[0] == w) {
+                            std::memcpy(latest_frame_.y.data(), src_yuv->data[0], y_sz);
+                        } else {
+                            for (int r = 0; r < h; ++r) {
+                                std::memcpy(latest_frame_.y.data() + r * w,
+                                            src_yuv->data[0] + r * src_yuv->linesize[0], w);
+                            }
                         }
-                        for (int r = 0; r < h / 2; ++r) {
-                            std::memcpy(latest_frame_.u.data() + r * (w / 2),
-                                        yuv_frame->data[1] + r * yuv_frame->linesize[1], w / 2);
-                            std::memcpy(latest_frame_.v.data() + r * (w / 2),
-                                        yuv_frame->data[2] + r * yuv_frame->linesize[2], w / 2);
+                        if (src_yuv->linesize[1] == w / 2 && src_yuv->linesize[2] == w / 2) {
+                            std::memcpy(latest_frame_.u.data(), src_yuv->data[1], uv_sz);
+                            std::memcpy(latest_frame_.v.data(), src_yuv->data[2], uv_sz);
+                        } else {
+                            for (int r = 0; r < h / 2; ++r) {
+                                std::memcpy(latest_frame_.u.data() + r * (w / 2),
+                                            src_yuv->data[1] + r * src_yuv->linesize[1], w / 2);
+                                std::memcpy(latest_frame_.v.data() + r * (w / 2),
+                                            src_yuv->data[2] + r * src_yuv->linesize[2], w / 2);
+                            }
                         }
                         ++latest_frame_.serial;
                     }
@@ -613,7 +679,7 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
         av_packet_unref(pkt);
     }
 
-    reader.abort_prefetch();
+    reader.stop();
 
     av_frame_free(&yuv_frame);
     av_frame_free(&frame);

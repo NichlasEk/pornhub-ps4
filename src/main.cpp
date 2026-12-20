@@ -101,7 +101,6 @@ int main(int argc, char* argv[]) {
 
                 app.update();
                 app.render();
-                SDL_Delay(8);
             }
         }
         app.shutdown();
