@@ -58,6 +58,7 @@ void App::shutdown() {
     cancel_feed_fetch();
     close_player();
     thumbs_.stop();
+    clear_text_cache();
 
     if (font_regular_) { TTF_CloseFont(font_regular_); font_regular_ = nullptr; }
     if (font_bold_)    { TTF_CloseFont(font_bold_);    font_bold_ = nullptr; }
@@ -203,6 +204,7 @@ void App::cycle_quality() {
     quality_idx_ = (quality_idx_ + 1) % static_cast<int>(current_details_.qualities.size());
     double pos = player_.current_time();
     player_.play(current_details_.qualities[quality_idx_].hls_url, pos);
+    show_toast("Quality: " + current_details_.qualities[quality_idx_].label);
     osd_visible_until_ = SDL_GetTicks() + 4500;
 }
 
@@ -220,8 +222,16 @@ void App::on_nav(int dx, int dy) {
 
     if (screen_ == Screen::Player) {
         osd_visible_until_ = SDL_GetTicks() + 4500;
-        if (dx < 0) player_.seek_relative(-15.0);
-        if (dx > 0) player_.seek_relative(15.0);
+        if (dx < 0) { player_.seek_relative(-15.0); show_toast("-15s"); }
+        if (dx > 0) { player_.seek_relative(15.0);  show_toast("+15s"); }
+        if (dy < 0) {
+            player_.adjust_volume(0.10f);
+            show_toast("Volume: " + std::to_string(static_cast<int>(std::round(player_.volume() * 100.0f))) + "%");
+        }
+        if (dy > 0) {
+            player_.adjust_volume(-0.10f);
+            show_toast("Volume: " + std::to_string(static_cast<int>(std::round(player_.volume() * 100.0f))) + "%");
+        }
         return;
     }
 
@@ -305,6 +315,7 @@ void App::on_favorite() {
     }
     if (screen_ == Screen::Player) {
         store_.toggle_favorite(current_video_item_);
+        show_toast(store_.is_favorite(current_video_item_.vkey) ? "Added to Favorites" : "Removed from Favorites");
         osd_visible_until_ = SDL_GetTicks() + 4500;
         return;
     }
@@ -336,6 +347,7 @@ void App::on_tab_step(int delta) {
     if (screen_ == Screen::Player) {
         osd_visible_until_ = SDL_GetTicks() + 4500;
         player_.seek_relative(delta * 60.0);
+        show_toast(delta > 0 ? "+60s" : "-60s");
         return;
     }
     int count = static_cast<int>(Tab::Count);
@@ -344,7 +356,18 @@ void App::on_tab_step(int delta) {
 }
 
 void App::on_page_step(int delta) {
-    if (osk_.is_open() || screen_ == Screen::Player) return;
+    if (osk_.is_open()) return;
+    if (screen_ == Screen::Player) {
+        // L2 / R2 switches to previous / next video in current list
+        if (!items_.empty()) {
+            int next_idx = selected_idx_ + delta;
+            if (next_idx >= 0 && next_idx < static_cast<int>(items_.size())) {
+                selected_idx_ = next_idx;
+                open_video(items_[selected_idx_]);
+            }
+        }
+        return;
+    }
     if (tab_ == Tab::Favorites || tab_ == Tab::History) return;
     if (tab_ == Tab::Categories && !in_category_feed_) return;
     if (tab_ == Tab::Search && search_query_.empty()) return;
@@ -492,11 +515,11 @@ void App::update() {
             details_loading_ = false;
             if (details_ok_ && !pending_details_.qualities.empty()) {
                 current_details_ = std::move(pending_details_);
-                // Default to 480p on PS4 for smooth decoding & rendering, best on Linux
+                // Default to 720p on PS4 (480p took only 8.4ms/frame out of 33ms!), best on Linux
                 quality_idx_ = 0;
 #ifdef __PS4__
                 for (size_t i = 0; i < current_details_.qualities.size(); ++i) {
-                    if (current_details_.qualities[i].height <= 480) {
+                    if (current_details_.qualities[i].height <= 720) {
                         quality_idx_ = static_cast<int>(i);
                         break;
                     }
@@ -511,38 +534,68 @@ void App::update() {
     }
 }
 
-void App::draw_text(TTF_Font* font, const std::string& text, int x, int y,
-                    SDL_Color color, int max_w) {
-    if (!font || text.empty()) return;
+void App::clear_text_cache() {
+    for (auto& kv : text_cache_) {
+        if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
+    }
+    text_cache_.clear();
+}
+
+void App::show_toast(const std::string& msg, Uint32 duration_ms) {
+    toast_msg_ = msg;
+    toast_until_ = SDL_GetTicks() + duration_ms;
+}
+
+const App::CachedText* App::get_cached_text(TTF_Font* font, const std::string& text,
+                                            SDL_Color color, int max_w) {
+    if (!font || text.empty()) return nullptr;
+    if (text_cache_.size() > 240) {
+        clear_text_cache();
+    }
+    std::string key;
+    key.reserve(text.size() + 32);
+    char hdr[48];
+    std::snprintf(hdr, sizeof(hdr), "%p|%u|%u|%u|%d|",
+                  static_cast<void*>(font), color.r, color.g, color.b, max_w);
+    key.append(hdr);
+    key.append(text);
+
+    auto it = text_cache_.find(key);
+    if (it != text_cache_.end()) {
+        return &it->second;
+    }
+
     SDL_Surface* surf = (max_w > 0)
         ? TTF_RenderUTF8_Blended_Wrapped(font, text.c_str(), color, static_cast<Uint32>(max_w))
         : TTF_RenderUTF8_Blended(font, text.c_str(), color);
-    if (!surf) return;
+    if (!surf) return nullptr;
     SDL_Texture* tex = SDL_CreateTextureFromSurface(renderer_, surf);
-    if (tex) {
-        SDL_Rect dst{x, y, surf->w, surf->h};
-        SDL_RenderCopy(renderer_, tex, nullptr, &dst);
-        SDL_DestroyTexture(tex);
-    }
+    CachedText ct{tex, surf->w, surf->h};
     SDL_FreeSurface(surf);
+    if (!tex) return nullptr;
+
+    auto res = text_cache_.emplace(std::move(key), ct);
+    return &res.first->second;
+}
+
+void App::draw_text(TTF_Font* font, const std::string& text, int x, int y,
+                    SDL_Color color, int max_w) {
+    const CachedText* ct = get_cached_text(font, text, color, max_w);
+    if (!ct) return;
+    SDL_Rect dst{x, y, ct->w, ct->h};
+    SDL_RenderCopy(renderer_, ct->tex, nullptr, &dst);
 }
 
 void App::draw_text_centered(TTF_Font* font, const std::string& text,
                              const SDL_Rect& box, SDL_Color color) {
-    if (!font || text.empty()) return;
-    SDL_Surface* surf = TTF_RenderUTF8_Blended(font, text.c_str(), color);
-    if (!surf) return;
-    SDL_Texture* tex = SDL_CreateTextureFromSurface(renderer_, surf);
-    if (tex) {
-        SDL_Rect dst{
-            box.x + (box.w - surf->w) / 2,
-            box.y + (box.h - surf->h) / 2,
-            surf->w, surf->h
-        };
-        SDL_RenderCopy(renderer_, tex, nullptr, &dst);
-        SDL_DestroyTexture(tex);
-    }
-    SDL_FreeSurface(surf);
+    const CachedText* ct = get_cached_text(font, text, color, 0);
+    if (!ct) return;
+    SDL_Rect dst{
+        box.x + (box.w - ct->w) / 2,
+        box.y + (box.h - ct->h) / 2,
+        ct->w, ct->h
+    };
+    SDL_RenderCopy(renderer_, ct->tex, nullptr, &dst);
 }
 
 void App::render_header() {
@@ -805,10 +858,20 @@ void App::render_player() {
     draw_text(font_regular_, time_str, 48, kHeight - 72, SDL_Color{240, 240, 240, 255});
 
     std::string p_hints =
-        "[X/Space] Play/Pause   [Left/Right] -/+15s   [L1/R1] -/+60s   "
-        "[Triangle/Q] Quality   [Square/F] Fav   [O/Esc] Back";
+        "[X] Play/Pause   [Left/Right] -/+15s   [Up/Down] Vol   [L1/R1] -/+60s   "
+        "[L2/R2] Prev/Next   [Triangle] Quality   [Square] Fav   [O] Back";
     SDL_Rect hbox{48, kHeight - 36, kWidth - 96, 28};
     draw_text_centered(font_small_, p_hints, hbox, SDL_Color{170, 170, 170, 255});
+
+    // Floating toast notification (seek/volume/quality/fav)
+    if (!toast_msg_.empty() && SDL_GetTicks() < toast_until_) {
+        SDL_Rect tbox{kWidth / 2 - 180, 110, 360, 56};
+        SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 210);
+        SDL_RenderFillRect(renderer_, &tbox);
+        SDL_SetRenderDrawColor(renderer_, 255, 144, 0, 255);
+        SDL_RenderDrawRect(renderer_, &tbox);
+        draw_text_centered(font_bold_, toast_msg_, tbox, SDL_Color{255, 255, 255, 255});
+    }
 }
 
 void App::render() {

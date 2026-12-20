@@ -144,6 +144,13 @@ void HlsPlayer::seek_to(double target_sec) {
     seek_requested_.store(true);
 }
 
+void HlsPlayer::adjust_volume(float delta) {
+    float v = volume_.load() + delta;
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+    volume_.store(v);
+}
+
 bool HlsPlayer::load_playlist(const std::string& master_url,
                               std::vector<Segment>& out_segs,
                               std::string& out_init_url,
@@ -546,9 +553,6 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
     double first_pts_sec = 0.0;
     Uint32 wall_start_ms = SDL_GetTicks();
     Uint32 pause_accum_ms = 0;
-    int stat_frames = 0;
-    double stat_decode_ms = 0.0;
-    Uint32 stat_t0_ms = SDL_GetTicks();
 
     state_.store(paused_.load() ? State::Paused : State::Playing);
     set_status("");
@@ -577,14 +581,8 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
         }
 
         if (pkt->stream_index == video_idx) {
-            Uint32 dec_t0 = SDL_GetTicks();
             if (avcodec_send_packet(vctx, pkt) == 0) {
                 while (avcodec_receive_frame(vctx, frame) == 0) {
-                    Uint32 dec_t1 = SDL_GetTicks();
-                    stat_decode_ms += static_cast<double>(dec_t1 - dec_t0);
-                    dec_t0 = dec_t1;
-                    ++stat_frames;
-
                     int w = frame->width;
                     int h = frame->height;
                     if (w <= 0 || h <= 0) continue;
@@ -616,11 +614,11 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
 
                         current_time_.store(seg_base_sec + rel);
 
-                        // Bounded sleep (never more than 500ms for a single frame)
+                        // Bounded sleep in fine 5ms slices for low-jitter 30/60fps pacing
                         int waited_ms = 0;
-                        while (diff > 0.004 && waited_ms < 500 &&
+                        while (diff > 0.002 && waited_ms < 500 &&
                                !stop_flag_.load() && !seek_requested_.load() && !paused_.load()) {
-                            int sleep_ms = std::min(15, static_cast<int>(diff * 1000.0));
+                            int sleep_ms = std::min(5, static_cast<int>(diff * 1000.0));
                             if (sleep_ms < 1) sleep_ms = 1;
                             SDL_Delay(static_cast<Uint32>(sleep_ms));
                             waited_ms += sleep_ms;
@@ -635,26 +633,6 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
                         } else if (diff > -0.05) {
                             vctx->skip_frame = AVDISCARD_DEFAULT;
                         }
-                    }
-
-                    // Periodic telemetry to player.log (every 2s)
-                    Uint32 now_stat = SDL_GetTicks();
-                    double stat_dt = static_cast<double>(now_stat - stat_t0_ms) / 1000.0;
-                    if (stat_dt >= 2.0) {
-                        size_t ring_kb = 0;
-                        {
-                            std::lock_guard<std::mutex> lk(reader.mtx);
-                            ring_kb = reader.count / 1024;
-                        }
-                        Uint32 aq_ms = audio_dev_ ? (SDL_GetQueuedAudioSize(audio_dev_) / (48 * 4)) : 0;
-                        plog("perf: " + std::to_string(w) + "x" + std::to_string(h) +
-                             " fps=" + std::to_string(stat_frames / stat_dt) +
-                             " avg_dec_ms=" + std::to_string(stat_frames ? stat_decode_ms / stat_frames : 0.0) +
-                             " ring_kb=" + std::to_string(ring_kb) +
-                             " audio_ms=" + std::to_string(aq_ms));
-                        stat_frames = 0;
-                        stat_decode_ms = 0.0;
-                        stat_t0_ms = now_stat;
                     }
 
                     if (drop_publish) continue;
@@ -726,6 +704,14 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
                                                 const_cast<const uint8_t**>(frame->extended_data),
                                                 frame->nb_samples);
                     if (converted > 0) {
+                        float vol = volume_.load(std::memory_order_relaxed);
+                        if (vol < 0.99f) {
+                            auto* samples = reinterpret_cast<int16_t*>(audio_out.data());
+                            int total_s = converted * 2;
+                            for (int s = 0; s < total_s; ++s) {
+                                samples[s] = static_cast<int16_t>(samples[s] * vol);
+                            }
+                        }
                         SDL_QueueAudio(audio_dev_, audio_out.data(),
                                        static_cast<Uint32>(converted * 2 * 2));
                     }
@@ -840,7 +826,6 @@ void HlsPlayer::render(SDL_Renderer* renderer, int win_w, int win_h) {
         }
     }
 
-    auto rt0 = std::chrono::steady_clock::now();
     if (have_new) {
         if (!video_tex_ || tex_w_ != upload_frame_.width || tex_h_ != upload_frame_.height) {
             if (video_tex_) SDL_DestroyTexture(video_tex_);
@@ -877,17 +862,5 @@ void HlsPlayer::render(SDL_Renderer* renderer, int win_w, int win_h) {
             dst.y = 0;
         }
         SDL_RenderCopy(renderer, video_tex_, nullptr, &dst);
-    }
-
-    if (have_new) {
-        static int r_cnt = 0;
-        static double r_ms = 0.0;
-        auto rt1 = std::chrono::steady_clock::now();
-        r_ms += std::chrono::duration<double, std::milli>(rt1 - rt0).count();
-        if (++r_cnt >= 45) {
-            plog("render: avg_upload_copy_ms=" + std::to_string(r_ms / r_cnt));
-            r_cnt = 0;
-            r_ms = 0.0;
-        }
     }
 }

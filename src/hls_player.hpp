@@ -32,6 +32,9 @@ public:
     void seek_relative(double delta_sec);
     void seek_to(double target_sec);
 
+    void adjust_volume(float delta);
+    float volume() const { return volume_.load(); }
+
     State state() const { return state_.load(); }
     double current_time() const { return current_time_.load(); }
     double duration() const { return duration_.load(); }
@@ -73,6 +76,7 @@ private:
     std::atomic<State> state_{State::Idle};
     std::atomic<double> current_time_{0.0};
     std::atomic<double> duration_{0.0};
+    std::atomic<float> volume_{1.0f};
 
     mutable std::mutex status_mtx_;
     std::string status_text_;

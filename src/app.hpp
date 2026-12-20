@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 class App {
@@ -70,6 +71,20 @@ private:
                    SDL_Color color, int max_w = 0);
     void draw_text_centered(TTF_Font* font, const std::string& text,
                             const SDL_Rect& box, SDL_Color color);
+    void clear_text_cache();
+    void show_toast(const std::string& msg, Uint32 duration_ms = 1800);
+
+    struct CachedText {
+        SDL_Texture* tex = nullptr;
+        int w = 0;
+        int h = 0;
+    };
+    const CachedText* get_cached_text(TTF_Font* font, const std::string& text,
+                                      SDL_Color color, int max_w);
+    std::unordered_map<std::string, CachedText> text_cache_;
+
+    std::string toast_msg_;
+    Uint32 toast_until_ = 0;
 
     SDL_Renderer* renderer_ = nullptr;
     TTF_Font* font_regular_ = nullptr;
