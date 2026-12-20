@@ -250,6 +250,8 @@ struct HlsMemReader {
         abort_prefetch();
     }
 
+    std::string last_err;
+
     bool load_next_segment() {
         if (cur_idx >= segs->size()) return false;
         if (stop_flag->load() || seek_flag->load()) return false;
@@ -269,8 +271,10 @@ struct HlsMemReader {
 
         cur_buf.clear();
         cur_pos = 0;
-        if (!http::get_bytes((*segs)[cur_idx].url, cur_buf, "https://www.pornhub.com/", 30, stop_flag)) {
-            plog("load_next_segment: http::get_bytes failed for seg " + std::to_string(cur_idx));
+        std::string herr;
+        if (!http::get_bytes((*segs)[cur_idx].url, cur_buf, "https://www.pornhub.com/", 30, stop_flag, &herr)) {
+            last_err = "seg " + std::to_string(cur_idx) + " download failed (" + herr + ")";
+            plog("load_next_segment: " + last_err);
             return false;
         }
         plog("load_next_segment: downloaded seg " + std::to_string(cur_idx) +
@@ -300,8 +304,8 @@ int avio_read_cb(void* opaque, uint8_t* buf, int buf_size) {
 
 } // namespace
 
-bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start_idx) {
-    if (start_idx >= segs.size()) return false;
+bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start_idx, std::string& out_err) {
+    if (start_idx >= segs.size()) { out_err = "invalid segment index"; return false; }
 
     plog("play_from_segment: start_idx=" + std::to_string(start_idx) +
          " total_segs=" + std::to_string(segs.size()));
@@ -315,18 +319,20 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
 
     set_status("Downloading segment...");
     if (!reader.load_next_segment()) {
-        plog("play_from_segment: initial segment download failed");
+        out_err = reader.last_err.empty() ? "initial segment download failed" : reader.last_err;
+        plog("play_from_segment: " + out_err);
         return false;
     }
 
     constexpr int kAvioBufSize = 32768;
     uint8_t* avio_buf = static_cast<uint8_t*>(av_malloc(kAvioBufSize));
-    if (!avio_buf) return false;
+    if (!avio_buf) { out_err = "av_malloc failed"; return false; }
 
     AVIOContext* avio_ctx = avio_alloc_context(
         avio_buf, kAvioBufSize, 0, &reader, avio_read_cb, nullptr, nullptr);
     if (!avio_ctx) {
         av_free(avio_buf);
+        out_err = "avio_alloc_context failed";
         return false;
     }
 
@@ -339,8 +345,10 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
     set_status("Opening stream...");
     plog("play_from_segment: avformat_open_input");
     const AVInputFormat* ts_fmt = av_find_input_format("mpegts");
-    if (avformat_open_input(&fmt_ctx, nullptr, ts_fmt, nullptr) < 0) {
-        plog("play_from_segment: avformat_open_input failed");
+    int r_open = avformat_open_input(&fmt_ctx, nullptr, ts_fmt, nullptr);
+    if (r_open < 0) {
+        out_err = "avformat_open_input failed (" + std::to_string(r_open) + ")";
+        plog("play_from_segment: " + out_err);
         avformat_free_context(fmt_ctx);
         av_freep(&avio_ctx->buffer);
         avio_context_free(&avio_ctx);
@@ -349,8 +357,10 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
 
     set_status("Probing stream...");
     plog("play_from_segment: avformat_find_stream_info");
-    if (avformat_find_stream_info(fmt_ctx, nullptr) < 0) {
-        plog("play_from_segment: avformat_find_stream_info failed");
+    int r_info = avformat_find_stream_info(fmt_ctx, nullptr);
+    if (r_info < 0) {
+        out_err = "avformat_find_stream_info failed (" + std::to_string(r_info) + ")";
+        plog("play_from_segment: " + out_err);
         avformat_close_input(&fmt_ctx);
         av_freep(&avio_ctx->buffer);
         avio_context_free(&avio_ctx);
@@ -369,6 +379,7 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
          " audio_idx=" + std::to_string(audio_idx));
 
     if (video_idx < 0) {
+        out_err = "no video stream found";
         avformat_close_input(&fmt_ctx);
         av_freep(&avio_ctx->buffer);
         avio_context_free(&avio_ctx);
@@ -379,6 +390,14 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
     set_status("Opening codecs...");
     AVCodecParameters* vpar = fmt_ctx->streams[video_idx]->codecpar;
     const AVCodec* vcodec = avcodec_find_decoder(vpar->codec_id);
+    if (!vcodec) {
+        out_err = "video decoder not found (codec_id=" + std::to_string(vpar->codec_id) + ")";
+        plog("play_from_segment: " + out_err);
+        avformat_close_input(&fmt_ctx);
+        av_freep(&avio_ctx->buffer);
+        avio_context_free(&avio_ctx);
+        return false;
+    }
     AVCodecContext* vctx = avcodec_alloc_context3(vcodec);
     avcodec_parameters_to_context(vctx, vpar);
 #ifdef __PS4__
@@ -387,8 +406,10 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
 #else
     vctx->thread_count = 4;
 #endif
-    if (avcodec_open2(vctx, vcodec, nullptr) < 0) {
-        plog("play_from_segment: avcodec_open2 video failed");
+    int r_vopen = avcodec_open2(vctx, vcodec, nullptr);
+    if (r_vopen < 0) {
+        out_err = "avcodec_open2 video failed (" + std::to_string(r_vopen) + ")";
+        plog("play_from_segment: " + out_err);
         avcodec_free_context(&vctx);
         avformat_close_input(&fmt_ctx);
         av_freep(&avio_ctx->buffer);
@@ -620,10 +641,11 @@ void HlsPlayer::worker_thread(std::string hls_url, double start_sec) {
         state_.store(State::Loading);
         set_status("Buffering...");
 
-        if (!play_from_segment(segs, seg_idx)) {
+        std::string play_err;
+        if (!play_from_segment(segs, seg_idx, play_err)) {
             if (!stop_flag_.load() && !seek_requested_.load()) {
                 state_.store(State::Error);
-                set_status("Playback error");
+                set_status(play_err.empty() ? "Playback error" : ("Error: " + play_err));
             }
             break;
         }

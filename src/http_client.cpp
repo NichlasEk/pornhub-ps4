@@ -102,10 +102,14 @@ bool get_bytes(const std::string& url,
                std::vector<uint8_t>& out_bytes,
                const std::string& referer,
                long timeout_sec,
-               std::atomic<bool>* cancel) {
+               std::atomic<bool>* cancel,
+               std::string* out_err) {
     out_bytes.clear();
     CURL* curl = curl_easy_init();
-    if (!curl) return false;
+    if (!curl) {
+        if (out_err) *out_err = "curl_easy_init failed";
+        return false;
+    }
 
     configure_common(curl, url, referer, timeout_sec, cancel, false);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_bytes_cb);
@@ -116,7 +120,15 @@ bool get_bytes(const std::string& url,
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_cleanup(curl);
 
-    return (res == CURLE_OK && code >= 200 && code < 400);
+    if (res != CURLE_OK) {
+        if (out_err) *out_err = std::string("curl: ") + curl_easy_strerror(res);
+        return false;
+    }
+    if (code < 200 || code >= 400) {
+        if (out_err) *out_err = "HTTP " + std::to_string(code);
+        return false;
+    }
+    return true;
 }
 
 std::string url_encode(const std::string& input) {

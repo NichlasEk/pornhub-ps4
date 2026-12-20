@@ -58,7 +58,7 @@ private:
 
     void worker_thread(std::string hls_url, double start_sec);
     bool load_playlist(const std::string& master_url, std::vector<Segment>& out_segs, double& out_dur);
-    bool play_from_segment(const std::vector<Segment>& segs, size_t start_idx);
+    bool play_from_segment(const std::vector<Segment>& segs, size_t start_idx, std::string& out_err);
 
     void set_status(const std::string& s);
 
