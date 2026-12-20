@@ -1,0 +1,87 @@
+#pragma once
+
+#include <SDL.h>
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+class HlsPlayer {
+public:
+    HlsPlayer();
+    ~HlsPlayer();
+
+    enum class State {
+        Idle,
+        Loading,
+        Playing,
+        Paused,
+        Ended,
+        Error
+    };
+
+    void play(const std::string& hls_url, double start_sec = 0.0);
+    void stop();
+
+    void toggle_pause();
+    void set_paused(bool p);
+    bool is_paused() const { return paused_.load(); }
+
+    void seek_relative(double delta_sec);
+    void seek_to(double target_sec);
+
+    State state() const { return state_.load(); }
+    double current_time() const { return current_time_.load(); }
+    double duration() const { return duration_.load(); }
+    std::string status_text() const;
+
+    // Must be called on the main SDL render thread
+    void render(SDL_Renderer* renderer, int win_w, int win_h);
+
+    struct Segment {
+        std::string url;
+        double start_sec = 0.0;
+        double duration = 0.0;
+    };
+
+private:
+    struct VideoFrame {
+        int width = 0;
+        int height = 0;
+        std::vector<uint8_t> y;
+        std::vector<uint8_t> u;
+        std::vector<uint8_t> v;
+        uint64_t serial = 0;
+    };
+
+    void worker_thread(std::string hls_url, double start_sec);
+    bool load_playlist(const std::string& master_url, std::vector<Segment>& out_segs, double& out_dur);
+    bool play_from_segment(const std::vector<Segment>& segs, size_t start_idx);
+
+    void set_status(const std::string& s);
+
+    std::thread worker_;
+    std::atomic<bool> stop_flag_{false};
+    std::atomic<bool> paused_{false};
+    std::atomic<bool> seek_requested_{false};
+    std::atomic<double> seek_target_{0.0};
+
+    std::atomic<State> state_{State::Idle};
+    std::atomic<double> current_time_{0.0};
+    std::atomic<double> duration_{0.0};
+
+    mutable std::mutex status_mtx_;
+    std::string status_text_;
+
+    std::mutex frame_mtx_;
+    VideoFrame latest_frame_;
+    uint64_t uploaded_serial_ = 0;
+
+    SDL_Texture* video_tex_ = nullptr;
+    int tex_w_ = 0;
+    int tex_h_ = 0;
+
+    SDL_AudioDeviceID audio_dev_ = 0;
+};

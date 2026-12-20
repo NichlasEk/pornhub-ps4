@@ -1,0 +1,12 @@
+build/
+data/
+eboot.bin
+pkg.gp4
+sce_sys/param.sfo
+*.pkg
+*.elf
+*.oelf
+*.o
+*.d
+.vscode/
+.DS_Store
