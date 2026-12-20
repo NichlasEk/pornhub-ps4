@@ -490,6 +490,9 @@ void App::handle_event(const SDL_Event& ev) {
 
 void App::update() {
     thumbs_.pump_uploads(renderer_, 4);
+    if (screen_ == Screen::Player) {
+        player_.update();
+    }
 
     // Check async feed loader
     {
@@ -840,7 +843,7 @@ void App::render_player() {
     SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 200);
     SDL_RenderFillRect(renderer_, &bot);
 
-    double cur = player_.current_time();
+    double cur = player_.display_time();
     double dur = player_.duration();
     double ratio = (dur > 0.0) ? std::clamp(cur / dur, 0.0, 1.0) : 0.0;
 
@@ -852,8 +855,15 @@ void App::render_player() {
     SDL_SetRenderDrawColor(renderer_, 255, 144, 0, 255);
     SDL_RenderFillRect(renderer_, &fill);
 
+    // Scrubber knob
+    int knob_x = track.x + static_cast<int>(track.w * ratio) - 8;
+    SDL_Rect knob{knob_x, track.y - 5, 16, 24};
+    SDL_SetRenderDrawColor(renderer_, 255, 255, 255, 255);
+    SDL_RenderFillRect(renderer_, &knob);
+
     std::string time_str = format_time(cur) + " / " + format_time(dur);
-    if (player_.is_paused()) time_str += "   [PAUSED]";
+    if (player_.is_scrubbing()) time_str += "   [SEEKING]";
+    else if (player_.is_paused()) time_str += "   [PAUSED]";
     if (store_.is_favorite(current_video_item_.vkey)) time_str += "   [FAVORITED]";
     draw_text(font_regular_, time_str, 48, kHeight - 72, SDL_Color{240, 240, 240, 255});
 

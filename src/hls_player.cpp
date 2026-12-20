@@ -130,18 +130,36 @@ void HlsPlayer::set_paused(bool p) {
 }
 
 void HlsPlayer::seek_relative(double delta_sec) {
-    double cur = current_time_.load();
+    double base = scrub_active_.load() ? scrub_target_.load() : current_time_.load();
     double dur = duration_.load();
-    double target = cur + delta_sec;
+    double target = base + delta_sec;
     if (target < 0.0) target = 0.0;
     if (dur > 0.0 && target > dur - 2.0) target = std::max(0.0, dur - 2.0);
-    seek_to(target);
+    scrub_target_.store(target);
+    scrub_active_.store(true);
+    scrub_commit_at_ms_ = SDL_GetTicks() + 350;
 }
 
 void HlsPlayer::seek_to(double target_sec) {
     if (target_sec < 0.0) target_sec = 0.0;
+    scrub_active_.store(false);
     seek_target_.store(target_sec);
+    current_time_.store(target_sec);
     seek_requested_.store(true);
+}
+
+void HlsPlayer::update() {
+    if (scrub_active_.load() && SDL_TICKS_PASSED(SDL_GetTicks(), scrub_commit_at_ms_)) {
+        double target = scrub_target_.load();
+        scrub_active_.store(false);
+        seek_target_.store(target);
+        current_time_.store(target);
+        seek_requested_.store(true);
+    }
+}
+
+double HlsPlayer::display_time() const {
+    return scrub_active_.load() ? scrub_target_.load() : current_time_.load();
 }
 
 void HlsPlayer::adjust_volume(float delta) {
@@ -283,7 +301,9 @@ struct HlsStreamReader {
         size_t off = 0;
         while (off < len) {
             std::unique_lock<std::mutex> lk(mtx);
-            cv_space.wait(lk, [&]() { return count < kRingCap || eof || cancelled(); });
+            while (count >= kRingCap && !eof && !cancelled()) {
+                cv_space.wait_for(lk, std::chrono::milliseconds(20));
+            }
             if (eof || cancelled()) return false;
             size_t avail = kRingCap - count;
             size_t chunk = std::min(avail, len - off);
@@ -302,8 +322,10 @@ struct HlsStreamReader {
 
     int read_bytes(uint8_t* dst, int max_len) {
         std::unique_lock<std::mutex> lk(mtx);
-        cv_data.wait(lk, [&]() { return count > 0 || eof || cancelled(); });
-        if (count == 0) {
+        while (count == 0 && !eof && !cancelled()) {
+            cv_data.wait_for(lk, std::chrono::milliseconds(20));
+        }
+        if (count == 0 || cancelled()) {
             return AVERROR_EOF;
         }
         size_t chunk = std::min(count, static_cast<size_t>(max_len));
@@ -394,6 +416,7 @@ int avio_read_cb(void* opaque, uint8_t* buf, int buf_size) {
 } // namespace
 
 bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start_idx,
+                                  double skip_within_seg,
                                   const std::vector<uint8_t>& init_data, std::string& out_err) {
     if (start_idx >= segs.size()) { out_err = "invalid segment index"; return false; }
 
@@ -551,11 +574,18 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
     double seg_base_sec = segs[start_idx].start_sec;
     bool have_first_pts = false;
     double first_pts_sec = 0.0;
+    bool skipping = (skip_within_seg > 0.35);
+    if (skipping) {
+        vctx->skip_frame = AVDISCARD_NONREF;
+        set_status("Seeking...");
+    }
     Uint32 wall_start_ms = SDL_GetTicks();
     Uint32 pause_accum_ms = 0;
 
-    state_.store(paused_.load() ? State::Paused : State::Playing);
-    set_status("");
+    if (!skipping) {
+        state_.store(paused_.load() ? State::Paused : State::Playing);
+        set_status("");
+    }
 
     while (!stop_flag_.load() && !seek_requested_.load()) {
         if (paused_.load()) {
@@ -568,7 +598,7 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
         }
 
         // Only throttle if audio queue is huge (> 8s) so fMP4 audio bursts never stall video
-        if (audio_dev_ != 0) {
+        if (audio_dev_ != 0 && !skipping) {
             while (SDL_GetQueuedAudioSize(audio_dev_) > 48000 * 2 * 2 * 8 &&
                    !stop_flag_.load() && !seek_requested_.load() && !paused_.load()) {
                 SDL_Delay(10);
@@ -587,7 +617,7 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
                     int h = frame->height;
                     if (w <= 0 || h <= 0) continue;
 
-                    // Compute PTS and pace video cleanly at 1.0x real-time using SDL_GetTicks
+                    // Compute PTS and handle exact sub-segment fast-skip + 1.0x pacing
                     int64_t pts = frame->best_effort_timestamp;
                     bool drop_publish = false;
                     if (pts != AV_NOPTS_VALUE) {
@@ -600,6 +630,25 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
                             pause_accum_ms = 0;
                         }
                         double rel = pts_sec - first_pts_sec;
+
+                        if (skipping) {
+                            if (rel < skip_within_seg - 0.20) {
+                                // Still fast-skipping inside segment to reach exact seek target
+                                continue;
+                            }
+                            // Reached exact seek target! Reset wall clock here and resume normal decode
+                            skipping = false;
+                            vctx->skip_frame = AVDISCARD_DEFAULT;
+                            first_pts_sec = pts_sec;
+                            seg_base_sec = segs[start_idx].start_sec + rel;
+                            wall_start_ms = now_ms;
+                            pause_accum_ms = 0;
+                            rel = 0.0;
+                            if (audio_dev_ != 0) SDL_ClearQueuedAudio(audio_dev_);
+                            state_.store(paused_.load() ? State::Paused : State::Playing);
+                            set_status("");
+                        }
+
                         double elapsed = static_cast<double>(now_ms - wall_start_ms - pause_accum_ms) / 1000.0;
                         double diff = rel - elapsed;
 
@@ -691,7 +740,7 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
                     }
                 }
             }
-        } else if (pkt->stream_index == audio_idx && actx && swr && audio_dev_ != 0) {
+        } else if (pkt->stream_index == audio_idx && actx && swr && audio_dev_ != 0 && !skipping) {
             if (avcodec_send_packet(actx, pkt) == 0) {
                 while (avcodec_receive_frame(actx, frame) == 0) {
                     int out_samples = static_cast<int>(av_rescale_rnd(
@@ -787,12 +836,13 @@ void HlsPlayer::worker_thread(std::string hls_url, double start_sec) {
 
         seek_requested_.store(false);
         if (audio_dev_ != 0) SDL_ClearQueuedAudio(audio_dev_);
-        current_time_.store(segs[seg_idx].start_sec);
+        double skip_in_seg = std::max(0.0, target - segs[seg_idx].start_sec);
+        current_time_.store(target);
         state_.store(State::Loading);
-        set_status("Buffering...");
+        set_status(skip_in_seg > 0.35 ? "Seeking..." : "Buffering...");
 
         std::string play_err;
-        if (!play_from_segment(segs, seg_idx, init_data, play_err)) {
+        if (!play_from_segment(segs, seg_idx, skip_in_seg, init_data, play_err)) {
             if (!stop_flag_.load() && !seek_requested_.load()) {
                 state_.store(State::Error);
                 set_status(play_err.empty() ? "Playback error" : ("Error: " + play_err));

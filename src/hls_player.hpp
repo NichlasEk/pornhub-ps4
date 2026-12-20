@@ -31,6 +31,10 @@ public:
 
     void seek_relative(double delta_sec);
     void seek_to(double target_sec);
+    void update(); // call once per frame on main thread to commit debounced seeks
+
+    bool is_scrubbing() const { return scrub_active_.load(); }
+    double display_time() const;
 
     void adjust_volume(float delta);
     float volume() const { return volume_.load(); }
@@ -63,6 +67,7 @@ private:
     bool load_playlist(const std::string& master_url, std::vector<Segment>& out_segs,
                        std::string& out_init_url, double& out_dur);
     bool play_from_segment(const std::vector<Segment>& segs, size_t start_idx,
+                           double skip_within_seg,
                            const std::vector<uint8_t>& init_data, std::string& out_err);
 
     void set_status(const std::string& s);
@@ -72,6 +77,11 @@ private:
     std::atomic<bool> paused_{false};
     std::atomic<bool> seek_requested_{false};
     std::atomic<double> seek_target_{0.0};
+
+    // Debounced scrub state (main thread)
+    std::atomic<bool> scrub_active_{false};
+    std::atomic<double> scrub_target_{0.0};
+    Uint32 scrub_commit_at_ms_ = 0;
 
     std::atomic<State> state_{State::Idle};
     std::atomic<double> current_time_{0.0};
