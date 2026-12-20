@@ -87,18 +87,21 @@ $(PS4_DIR)/%.o: src/%.cpp | $(PS4_DIR)
 $(PS4_DIR)/pornhub_ps4.elf: $(PS4_OBJS)
 	$(PS4_LD) $(PS4_OBJS) -o $@ $(PS4_LDFLAGS)
 
+AUTHINFO    := "000000000000000000000000001C004000FF000000000080000000000000000000000000000000000000008000400040000000000000008000000000000000080040FFFF000000F000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+
 eboot.bin: $(PS4_DIR)/pornhub_ps4.elf
-	$(OPENORBIS)/bin/create-fself -in=$< -out=$(PS4_DIR)/pornhub_ps4.oelf --eboot "$@" --paid 0x3800000000000011
+	$(OPENORBIS)/bin/create-fself -in=$< -out=$(PS4_DIR)/pornhub_ps4.oelf --eboot "$@" --paid 0x3800000000000035 --authinfo $(AUTHINFO)
 
 sce_sys/param.sfo: Makefile
 	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_new $@
 	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ APP_TYPE --type Integer --maxsize 4 --value 1
 	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ APP_VER --type Utf8 --maxsize 8 --value '$(VERSION)'
 	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ ATTRIBUTE --type Integer --maxsize 4 --value 0
-	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ CATEGORY --type Utf8 --maxsize 4 --value 'gd'
+	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ CATEGORY --type Utf8 --maxsize 4 --value 'gde'
+	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ FORMAT --type Utf8 --maxsize 4 --value 'obs'
 	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ CONTENT_ID --type Utf8 --maxsize 48 --value '$(CONTENT_ID)'
 	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0
-	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ SYSTEM_VER --type Integer --maxsize 4 --value 0
+	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ SYSTEM_VER --type Integer --maxsize 4 --value 1020
 	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ TITLE --type Utf8 --maxsize 128 --value '$(TITLE)'
 	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ TITLE_ID --type Utf8 --maxsize 12 --value '$(TITLE_ID)'
 	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ VERSION --type Utf8 --maxsize 8 --value '$(VERSION)'
