@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 
 #ifdef __PS4__
+#include <cstdint>
 #include <orbis/libkernel.h>
 #include <orbis/Sysmodule.h>
 #include <orbis/Net.h>
@@ -11,6 +12,18 @@
 #endif
 
 namespace platform {
+
+inline void pin_current_thread(int core_id) {
+#ifdef __PS4__
+    if (core_id >= 0 && core_id < 6) {
+        using SetaffFn = int(*)(OrbisPthread, uint64_t);
+        auto fn = reinterpret_cast<SetaffFn>(&scePthreadSetaffinity);
+        fn(scePthreadSelf(), static_cast<uint64_t>(1ULL << core_id));
+    }
+#else
+    (void)core_id;
+#endif
+}
 
 inline std::string assets_dir() {
 #ifdef __PS4__

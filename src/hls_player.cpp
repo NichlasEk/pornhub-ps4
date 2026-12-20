@@ -103,9 +103,15 @@ void HlsPlayer::play(const std::string& hls_url, double start_sec) {
 
 void HlsPlayer::stop() {
     stop_flag_.store(true);
+    frame_space_cv_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
     }
+    {
+        std::lock_guard<std::mutex> lk(frame_mtx_);
+        frame_queue_.clear();
+    }
+    clock_reset_.store(true);
     if (audio_dev_ != 0) {
         SDL_ClearQueuedAudio(audio_dev_);
         SDL_CloseAudioDevice(audio_dev_);
@@ -357,6 +363,7 @@ struct HlsStreamReader {
     }
 
     void download_loop() {
+        platform::pin_current_thread(1); // Core 1: HTTPS + mbedTLS streaming
         bool owned_curl = false;
         if (!curl) {
             curl = curl_easy_init();
@@ -423,6 +430,65 @@ int avio_read_cb(void* opaque, uint8_t* buf, int buf_size) {
     if (r->cancelled()) return AVERROR_EOF;
     return r->read_bytes(buf, buf_size);
 }
+
+struct PacketQueue {
+    std::mutex mtx;
+    std::condition_variable cv_data;
+    std::condition_variable cv_space;
+    std::deque<AVPacket*> pkts;
+    size_t max_pkts = 96;
+    bool eof = false;
+
+    bool push(AVPacket* pkt, std::atomic<bool>& stop_flag, std::atomic<bool>& seek_flag) {
+        std::unique_lock<std::mutex> lk(mtx);
+        while (pkts.size() >= max_pkts && !eof && !stop_flag.load() && !seek_flag.load()) {
+            cv_space.wait_for(lk, std::chrono::milliseconds(10));
+        }
+        if (eof || stop_flag.load() || seek_flag.load()) {
+            av_packet_free(&pkt);
+            return false;
+        }
+        pkts.push_back(pkt);
+        cv_data.notify_one();
+        return true;
+    }
+
+    AVPacket* pop(std::atomic<bool>& stop_flag, std::atomic<bool>& seek_flag) {
+        std::unique_lock<std::mutex> lk(mtx);
+        while (pkts.empty() && !eof && !stop_flag.load() && !seek_flag.load()) {
+            cv_data.wait_for(lk, std::chrono::milliseconds(10));
+        }
+        if (pkts.empty() || stop_flag.load() || seek_flag.load()) {
+            return nullptr;
+        }
+        AVPacket* p = pkts.front();
+        pkts.pop_front();
+        cv_space.notify_one();
+        return p;
+    }
+
+    void set_eof() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            eof = true;
+        }
+        cv_data.notify_all();
+        cv_space.notify_all();
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mtx);
+        for (auto* p : pkts) av_packet_free(&p);
+        pkts.clear();
+        eof = true;
+        cv_data.notify_all();
+        cv_space.notify_all();
+    }
+
+    ~PacketQueue() {
+        clear();
+    }
+};
 
 } // namespace
 
@@ -565,223 +631,234 @@ bool HlsPlayer::play_from_segment(void* curl_handle, const std::vector<Segment>&
         }
     }
 
-    SwsContext* sws = nullptr;
-    int sws_w = 0, sws_h = 0;
-    AVPixelFormat sws_fmt = AV_PIX_FMT_NONE;
-
-    AVPacket* pkt = av_packet_alloc();
-    AVFrame* frame = av_frame_alloc();
-    AVFrame* yuv_frame = av_frame_alloc();
-    std::vector<uint8_t> yuv_buf;
-    std::vector<uint8_t> audio_out(48000 * 2 * 2);
+    // Reset decoded frame queue & presentation clock for this segment
+    {
+        std::lock_guard<std::mutex> lk(frame_mtx_);
+        frame_queue_.clear();
+    }
+    clock_reset_.store(true);
 
     AVRational v_tb = fmt_ctx->streams[video_idx]->time_base;
     double seg_base_sec = segs[start_idx].start_sec;
-    bool have_first_pts = false;
-    double first_pts_sec = 0.0;
-    bool skipping = (skip_within_seg > 0.35);
-    if (skipping) {
+    std::atomic<bool> skipping{skip_within_seg > 0.35};
+    if (skipping.load()) {
         vctx->skip_frame = AVDISCARD_NONREF;
         set_status("Seeking...");
-    }
-    Uint32 wall_start_ms = SDL_GetTicks();
-    Uint32 pause_accum_ms = 0;
-
-    if (!skipping) {
+    } else {
         state_.store(paused_.load() ? State::Paused : State::Playing);
         set_status("");
     }
 
-    while (!stop_flag_.load() && !seek_requested_.load()) {
-        if (paused_.load()) {
-            Uint32 p0 = SDL_GetTicks();
-            while (paused_.load() && !stop_flag_.load() && !seek_requested_.load()) {
-                SDL_Delay(15);
-            }
-            pause_accum_ms += (SDL_GetTicks() - p0);
-            if (stop_flag_.load() || seek_requested_.load()) break;
-        }
+    PacketQueue video_q;
+    PacketQueue audio_q;
+    video_q.max_pkts = 96;
+    audio_q.max_pkts = 160;
 
-        // Only throttle if audio queue is huge (> 8s) so fMP4 audio bursts never stall video
-        if (audio_dev_ != 0 && !skipping) {
-            while (SDL_GetQueuedAudioSize(audio_dev_) > 48000 * 2 * 2 * 8 &&
-                   !stop_flag_.load() && !seek_requested_.load() && !paused_.load()) {
-                SDL_Delay(10);
-            }
-        }
+    // ---- Core 3: Dedicated Audio Decode + Resample Thread ----
+    std::thread audio_thread;
+    if (audio_idx >= 0 && actx && swr && audio_dev_ != 0) {
+        audio_thread = std::thread([&]() {
+            platform::pin_current_thread(3); // Core 3: AAC decode + Swr resample
+            AVFrame* aframe = av_frame_alloc();
+            std::vector<uint8_t> audio_out(48000 * 2 * 2);
 
-        int ret = av_read_frame(fmt_ctx, pkt);
-        if (ret < 0) {
-            break;
-        }
+            while (!stop_flag_.load() && !seek_requested_.load()) {
+                AVPacket* apkt = audio_q.pop(stop_flag_, seek_requested_);
+                if (!apkt) break;
 
-        if (pkt->stream_index == video_idx) {
-            if (avcodec_send_packet(vctx, pkt) == 0) {
-                while (avcodec_receive_frame(vctx, frame) == 0) {
-                    int w = frame->width;
-                    int h = frame->height;
-                    if (w <= 0 || h <= 0) continue;
+                if (skipping.load()) {
+                    av_packet_free(&apkt);
+                    continue;
+                }
 
-                    // Compute PTS and handle exact sub-segment fast-skip + 1.0x pacing
-                    int64_t pts = frame->best_effort_timestamp;
-                    bool drop_publish = false;
-                    if (pts != AV_NOPTS_VALUE) {
-                        double pts_sec = pts * av_q2d(v_tb);
-                        Uint32 now_ms = SDL_GetTicks();
-                        if (!have_first_pts) {
-                            have_first_pts = true;
-                            first_pts_sec = pts_sec;
-                            wall_start_ms = now_ms;
-                            pause_accum_ms = 0;
-                        }
-                        double rel = pts_sec - first_pts_sec;
+                // Backpressure only if > 6s of audio queued
+                while (SDL_GetQueuedAudioSize(audio_dev_) > 48000 * 2 * 2 * 6 &&
+                       !stop_flag_.load() && !seek_requested_.load()) {
+                    SDL_Delay(10);
+                }
 
-                        if (skipping) {
-                            if (rel < skip_within_seg - 0.20) {
-                                // Still fast-skipping inside segment to reach exact seek target
-                                continue;
+                if (avcodec_send_packet(actx, apkt) == 0) {
+                    while (avcodec_receive_frame(actx, aframe) == 0) {
+                        int out_samples = static_cast<int>(av_rescale_rnd(
+                            swr_get_delay(swr, actx->sample_rate) + aframe->nb_samples,
+                            48000, actx->sample_rate, AV_ROUND_UP));
+                        size_t needed_bytes = static_cast<size_t>(out_samples) * 2 * 2;
+                        if (audio_out.size() < needed_bytes) audio_out.resize(needed_bytes);
+                        uint8_t* out_ptr = audio_out.data();
+                        int converted = swr_convert(swr, &out_ptr, out_samples,
+                                                    const_cast<const uint8_t**>(aframe->extended_data),
+                                                    aframe->nb_samples);
+                        if (converted > 0) {
+                            float vol = volume_.load(std::memory_order_relaxed);
+                            if (vol < 0.99f) {
+                                auto* samples = reinterpret_cast<int16_t*>(audio_out.data());
+                                int total_s = converted * 2;
+                                for (int s = 0; s < total_s; ++s) {
+                                    samples[s] = static_cast<int16_t>(samples[s] * vol);
+                                }
                             }
-                            // Reached exact seek target! Reset wall clock here and resume normal decode
-                            skipping = false;
-                            vctx->skip_frame = AVDISCARD_DEFAULT;
-                            first_pts_sec = pts_sec;
-                            seg_base_sec = segs[start_idx].start_sec + rel;
-                            wall_start_ms = now_ms;
-                            pause_accum_ms = 0;
-                            rel = 0.0;
-                            if (audio_dev_ != 0) SDL_ClearQueuedAudio(audio_dev_);
-                            state_.store(paused_.load() ? State::Paused : State::Playing);
-                            set_status("");
-                        }
-
-                        double elapsed = static_cast<double>(now_ms - wall_start_ms - pause_accum_ms) / 1000.0;
-                        double diff = rel - elapsed;
-
-                        // Resync clock on genuine timestamp discontinuity
-                        if (diff > 2.0 || diff < -2.0) {
-                            first_pts_sec = pts_sec;
-                            wall_start_ms = now_ms;
-                            pause_accum_ms = 0;
-                            rel = 0.0;
-                            diff = 0.0;
-                        }
-
-                        current_time_.store(seg_base_sec + rel);
-
-                        // Bounded sleep in fine 5ms slices for low-jitter 30/60fps pacing
-                        int waited_ms = 0;
-                        while (diff > 0.002 && waited_ms < 500 &&
-                               !stop_flag_.load() && !seek_requested_.load() && !paused_.load()) {
-                            int sleep_ms = std::min(5, static_cast<int>(diff * 1000.0));
-                            if (sleep_ms < 1) sleep_ms = 1;
-                            SDL_Delay(static_cast<Uint32>(sleep_ms));
-                            waited_ms += sleep_ms;
-                            now_ms = SDL_GetTicks();
-                            elapsed = static_cast<double>(now_ms - wall_start_ms - pause_accum_ms) / 1000.0;
-                            diff = rel - elapsed;
-                        }
-
-                        if (diff < -0.15) {
-                            vctx->skip_frame = AVDISCARD_NONREF;
-                            drop_publish = true;
-                        } else if (diff > -0.05) {
-                            vctx->skip_frame = AVDISCARD_DEFAULT;
+                            SDL_QueueAudio(audio_dev_, audio_out.data(),
+                                           static_cast<Uint32>(converted * 2 * 2));
                         }
                     }
+                }
+                av_packet_free(&apkt);
+            }
+            av_frame_free(&aframe);
+        });
+    }
 
-                    if (drop_publish) continue;
+    // ---- Core 4: Dedicated Video H.264 Decode Thread (feeds 8-frame lookahead queue) ----
+    std::thread video_thread([&]() {
+        platform::pin_current_thread(4); // Core 4: H.264 video decode
+        SwsContext* sws = nullptr;
+        int sws_w = 0, sws_h = 0;
+        AVPixelFormat sws_fmt = AV_PIX_FMT_NONE;
+        AVFrame* vframe = av_frame_alloc();
+        AVFrame* yuv_frame = av_frame_alloc();
+        std::vector<uint8_t> yuv_buf;
 
-                    // Zero-copy fast path when decoder outputs YUV420P directly (99.9% of H.264)
-                    AVFrame* src_yuv = frame;
-                    if (frame->format != AV_PIX_FMT_YUV420P) {
-                        if (!sws || w != sws_w || h != sws_h || frame->format != sws_fmt) {
+        bool have_first_pts = false;
+        double first_pts_sec = 0.0;
+        double cur_seg_base = seg_base_sec;
+        double last_pts_sec = 0.0;
+
+        while (!stop_flag_.load() && !seek_requested_.load()) {
+            AVPacket* vpkt = video_q.pop(stop_flag_, seek_requested_);
+            if (!vpkt) break;
+
+            if (avcodec_send_packet(vctx, vpkt) == 0) {
+                while (avcodec_receive_frame(vctx, vframe) == 0 &&
+                       !stop_flag_.load() && !seek_requested_.load()) {
+                    int w = vframe->width;
+                    int h = vframe->height;
+                    if (w <= 0 || h <= 0) continue;
+
+                    int64_t pts = vframe->best_effort_timestamp;
+                    double pts_sec = (pts != AV_NOPTS_VALUE) ? (pts * av_q2d(v_tb)) : (last_pts_sec + 1.0 / 30.0);
+                    last_pts_sec = pts_sec;
+
+                    if (!have_first_pts) {
+                        have_first_pts = true;
+                        first_pts_sec = pts_sec;
+                    }
+                    double rel = pts_sec - first_pts_sec;
+
+                    if (skipping.load()) {
+                        if (rel < skip_within_seg - 0.20) {
+                            continue;
+                        }
+                        skipping.store(false);
+                        vctx->skip_frame = AVDISCARD_DEFAULT;
+                        cur_seg_base = seg_base_sec + rel;
+                        first_pts_sec = pts_sec;
+                        rel = 0.0;
+                        if (audio_dev_ != 0) SDL_ClearQueuedAudio(audio_dev_);
+                        clock_reset_.store(true);
+                        state_.store(paused_.load() ? State::Paused : State::Playing);
+                        set_status("");
+                    }
+
+                    // Wait for space in 8-frame decoded lookahead buffer
+                    {
+                        std::unique_lock<std::mutex> lk(frame_mtx_);
+                        while (frame_queue_.size() >= 8 && !stop_flag_.load() && !seek_requested_.load()) {
+                            frame_space_cv_.wait_for(lk, std::chrono::milliseconds(10));
+                        }
+                        if (stop_flag_.load() || seek_requested_.load()) break;
+                    }
+
+                    // Zero-copy fast path when decoder outputs YUV420P directly
+                    AVFrame* src_yuv = vframe;
+                    if (vframe->format != AV_PIX_FMT_YUV420P) {
+                        if (!sws || w != sws_w || h != sws_h || vframe->format != sws_fmt) {
                             if (sws) sws_freeContext(sws);
-                            sws = sws_getContext(w, h, static_cast<AVPixelFormat>(frame->format),
+                            sws = sws_getContext(w, h, static_cast<AVPixelFormat>(vframe->format),
                                                  w, h, AV_PIX_FMT_YUV420P,
                                                  SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
                             sws_w = w;
                             sws_h = h;
-                            sws_fmt = static_cast<AVPixelFormat>(frame->format);
+                            sws_fmt = static_cast<AVPixelFormat>(vframe->format);
                             int needed = av_image_get_buffer_size(AV_PIX_FMT_YUV420P, w, h, 1);
                             yuv_buf.resize(static_cast<size_t>(needed));
                             av_image_fill_arrays(yuv_frame->data, yuv_frame->linesize,
                                                  yuv_buf.data(), AV_PIX_FMT_YUV420P, w, h, 1);
                         }
-                        sws_scale(sws, frame->data, frame->linesize, 0, h,
+                        sws_scale(sws, vframe->data, vframe->linesize, 0, h,
                                   yuv_frame->data, yuv_frame->linesize);
                         src_yuv = yuv_frame;
                     }
 
-                    // Publish YUV420P frame
-                    {
-                        std::lock_guard<std::mutex> lk(frame_mtx_);
-                        latest_frame_.width = w;
-                        latest_frame_.height = h;
-                        size_t y_sz = static_cast<size_t>(w) * static_cast<size_t>(h);
-                        size_t uv_sz = static_cast<size_t>(w / 2) * static_cast<size_t>(h / 2);
-                        latest_frame_.y.resize(y_sz);
-                        latest_frame_.u.resize(uv_sz);
-                        latest_frame_.v.resize(uv_sz);
-                        if (src_yuv->linesize[0] == w) {
-                            std::memcpy(latest_frame_.y.data(), src_yuv->data[0], y_sz);
-                        } else {
-                            for (int r = 0; r < h; ++r) {
-                                std::memcpy(latest_frame_.y.data() + r * w,
-                                            src_yuv->data[0] + r * src_yuv->linesize[0], w);
-                            }
+                    VideoFrame out;
+                    out.width = w;
+                    out.height = h;
+                    out.pts_sec = pts_sec;
+                    out.stream_time_sec = cur_seg_base + rel;
+                    size_t y_sz = static_cast<size_t>(w) * static_cast<size_t>(h);
+                    size_t uv_sz = static_cast<size_t>(w / 2) * static_cast<size_t>(h / 2);
+                    out.y.resize(y_sz);
+                    out.u.resize(uv_sz);
+                    out.v.resize(uv_sz);
+                    if (src_yuv->linesize[0] == w) {
+                        std::memcpy(out.y.data(), src_yuv->data[0], y_sz);
+                    } else {
+                        for (int r = 0; r < h; ++r) {
+                            std::memcpy(out.y.data() + r * w,
+                                        src_yuv->data[0] + r * src_yuv->linesize[0], w);
                         }
-                        if (src_yuv->linesize[1] == w / 2 && src_yuv->linesize[2] == w / 2) {
-                            std::memcpy(latest_frame_.u.data(), src_yuv->data[1], uv_sz);
-                            std::memcpy(latest_frame_.v.data(), src_yuv->data[2], uv_sz);
-                        } else {
-                            for (int r = 0; r < h / 2; ++r) {
-                                std::memcpy(latest_frame_.u.data() + r * (w / 2),
-                                            src_yuv->data[1] + r * src_yuv->linesize[1], w / 2);
-                                std::memcpy(latest_frame_.v.data() + r * (w / 2),
-                                            src_yuv->data[2] + r * src_yuv->linesize[2], w / 2);
-                            }
-                        }
-                        ++latest_frame_.serial;
                     }
+                    if (src_yuv->linesize[1] == w / 2 && src_yuv->linesize[2] == w / 2) {
+                        std::memcpy(out.u.data(), src_yuv->data[1], uv_sz);
+                        std::memcpy(out.v.data(), src_yuv->data[2], uv_sz);
+                    } else {
+                        for (int r = 0; r < h / 2; ++r) {
+                            std::memcpy(out.u.data() + r * (w / 2),
+                                        src_yuv->data[1] + r * src_yuv->linesize[1], w / 2);
+                            std::memcpy(out.v.data() + r * (w / 2),
+                                        src_yuv->data[2] + r * src_yuv->linesize[2], w / 2);
+                        }
+                    }
+
+                    std::lock_guard<std::mutex> lk(frame_mtx_);
+                    frame_queue_.push_back(std::move(out));
                 }
             }
-        } else if (pkt->stream_index == audio_idx && actx && swr && audio_dev_ != 0 && !skipping) {
-            if (avcodec_send_packet(actx, pkt) == 0) {
-                while (avcodec_receive_frame(actx, frame) == 0) {
-                    int out_samples = static_cast<int>(av_rescale_rnd(
-                        swr_get_delay(swr, actx->sample_rate) + frame->nb_samples,
-                        48000, actx->sample_rate, AV_ROUND_UP));
-                    size_t needed_bytes = static_cast<size_t>(out_samples) * 2 * 2;
-                    if (audio_out.size() < needed_bytes) audio_out.resize(needed_bytes);
-                    uint8_t* out_ptr = audio_out.data();
-                    int converted = swr_convert(swr, &out_ptr, out_samples,
-                                                const_cast<const uint8_t**>(frame->extended_data),
-                                                frame->nb_samples);
-                    if (converted > 0) {
-                        float vol = volume_.load(std::memory_order_relaxed);
-                        if (vol < 0.99f) {
-                            auto* samples = reinterpret_cast<int16_t*>(audio_out.data());
-                            int total_s = converted * 2;
-                            for (int s = 0; s < total_s; ++s) {
-                                samples[s] = static_cast<int16_t>(samples[s] * vol);
-                            }
-                        }
-                        SDL_QueueAudio(audio_dev_, audio_out.data(),
-                                       static_cast<Uint32>(converted * 2 * 2));
-                    }
-                }
-            }
+            av_packet_free(&vpkt);
         }
 
+        if (sws) sws_freeContext(sws);
+        av_frame_free(&yuv_frame);
+        av_frame_free(&vframe);
+    });
+
+    // ---- Core 2 (this thread): Dedicated Demuxer Loop ----
+    AVPacket* pkt = av_packet_alloc();
+    while (!stop_flag_.load() && !seek_requested_.load()) {
+        int ret = av_read_frame(fmt_ctx, pkt);
+        if (ret < 0) {
+            break;
+        }
+        if (pkt->stream_index == video_idx) {
+            AVPacket* clone = av_packet_clone(pkt);
+            if (clone) video_q.push(clone, stop_flag_, seek_requested_);
+        } else if (pkt->stream_index == audio_idx && audio_thread.joinable()) {
+            AVPacket* clone = av_packet_clone(pkt);
+            if (clone) audio_q.push(clone, stop_flag_, seek_requested_);
+        }
         av_packet_unref(pkt);
     }
+    av_packet_free(&pkt);
 
+    video_q.set_eof();
+    audio_q.set_eof();
+    frame_space_cv_.notify_all();
     reader.stop();
 
-    av_frame_free(&yuv_frame);
-    av_frame_free(&frame);
-    av_packet_free(&pkt);
-    if (sws) sws_freeContext(sws);
+    if (video_thread.joinable()) video_thread.join();
+    if (audio_thread.joinable()) audio_thread.join();
+    video_q.clear();
+    audio_q.clear();
+
     if (swr) swr_free(&swr);
     if (actx) avcodec_free_context(&actx);
     avcodec_free_context(&vctx);
@@ -795,6 +872,7 @@ bool HlsPlayer::play_from_segment(void* curl_handle, const std::vector<Segment>&
 }
 
 void HlsPlayer::worker_thread(std::string hls_url, double start_sec) {
+    platform::pin_current_thread(2); // Core 2: playlist + demuxer coordinator
     http::Session playlist_session;
     std::vector<Segment> segs;
     std::string init_url;
@@ -878,19 +956,60 @@ void HlsPlayer::worker_thread(std::string hls_url, double start_sec) {
 }
 
 void HlsPlayer::render(SDL_Renderer* renderer, int win_w, int win_h) {
+    // VSync-driven presentation on Core 0: pop the due frame from the 8-frame lookahead queue!
+    if (clock_reset_.exchange(false)) {
+        clock_started_ = false;
+        clock_was_paused_ = false;
+    }
+
+    Uint32 now_ms = SDL_GetTicks();
+    bool is_p = paused_.load();
+    if (is_p && !clock_was_paused_) {
+        clock_pause_start_ms_ = now_ms;
+        clock_was_paused_ = true;
+    } else if (!is_p && clock_was_paused_) {
+        clock_start_ms_ += (now_ms - clock_pause_start_ms_);
+        clock_was_paused_ = false;
+    }
+
     bool have_new = false;
-    {
+    if (!is_p) {
         std::lock_guard<std::mutex> lk(frame_mtx_);
-        if (latest_frame_.serial != uploaded_serial_ &&
-            latest_frame_.width > 0 && latest_frame_.height > 0) {
-            std::swap(upload_frame_, latest_frame_);
-            uploaded_serial_ = upload_frame_.serial;
-            latest_frame_.serial = uploaded_serial_; // prevent swap ping-pong!
+        while (!frame_queue_.empty()) {
+            const auto& front = frame_queue_.front();
+            if (!clock_started_) {
+                clock_started_ = true;
+                clock_first_pts_ = front.pts_sec;
+                clock_start_ms_ = now_ms;
+            }
+            double rel = front.pts_sec - clock_first_pts_;
+            double elapsed = static_cast<double>(now_ms - clock_start_ms_) / 1000.0;
+            double diff = rel - elapsed;
+
+            // Resync clock on genuine timestamp discontinuity
+            if (diff > 2.0 || diff < -2.0) {
+                clock_first_pts_ = front.pts_sec;
+                clock_start_ms_ = now_ms;
+                diff = 0.0;
+            }
+
+            if (diff > 0.008) {
+                // Not due yet — wait for next 60Hz VSync
+                break;
+            }
+
+            // Frame is due (or slightly late): pop it and check if another newer frame is also due
+            upload_frame_ = std::move(frame_queue_.front());
+            frame_queue_.pop_front();
+            current_time_.store(upload_frame_.stream_time_sec);
             have_new = true;
+        }
+        if (have_new) {
+            frame_space_cv_.notify_one();
         }
     }
 
-    if (have_new) {
+    if (have_new && upload_frame_.width > 0 && upload_frame_.height > 0) {
         if (!video_tex_ || tex_w_ != upload_frame_.width || tex_h_ != upload_frame_.height) {
             if (video_tex_) SDL_DestroyTexture(video_tex_);
             video_tex_ = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_IYUV,

@@ -2,7 +2,9 @@
 
 #include <SDL.h>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -57,10 +59,11 @@ private:
     struct VideoFrame {
         int width = 0;
         int height = 0;
+        double pts_sec = 0.0;
+        double stream_time_sec = 0.0;
         std::vector<uint8_t> y;
         std::vector<uint8_t> u;
         std::vector<uint8_t> v;
-        uint64_t serial = 0;
     };
 
     void worker_thread(std::string hls_url, double start_sec);
@@ -91,10 +94,19 @@ private:
     mutable std::mutex status_mtx_;
     std::string status_text_;
 
+    // Decoded YUV420P lookahead queue (Core 4 -> Core 0 VSync presenter)
     std::mutex frame_mtx_;
-    VideoFrame latest_frame_;
+    std::condition_variable frame_space_cv_;
+    std::deque<VideoFrame> frame_queue_;
     VideoFrame upload_frame_;
-    uint64_t uploaded_serial_ = 0;
+
+    // Presentation clock (main render thread, Core 0)
+    bool clock_started_ = false;
+    double clock_first_pts_ = 0.0;
+    Uint32 clock_start_ms_ = 0;
+    Uint32 clock_pause_start_ms_ = 0;
+    bool clock_was_paused_ = false;
+    std::atomic<bool> clock_reset_{true};
 
     SDL_Texture* video_tex_ = nullptr;
     int tex_w_ = 0;

@@ -519,12 +519,11 @@ void App::update() {
             details_loading_ = false;
             if (details_ok_ && !pending_details_.qualities.empty()) {
                 current_details_ = std::move(pending_details_);
-                // Default to 480p on PS4 (locked 29.97fps @ 8.4ms/frame, instant start & seek);
-                // press Triangle anytime to switch up to 720p/1080p!
+                // Default to 720p on PS4 with 5-core parallel pipeline (Triangle switches 1080p/720p/480p/240p)
                 quality_idx_ = 0;
 #ifdef __PS4__
                 for (size_t i = 0; i < current_details_.qualities.size(); ++i) {
-                    if (current_details_.qualities[i].height <= 480) {
+                    if (current_details_.qualities[i].height <= 720) {
                         quality_idx_ = static_cast<int>(i);
                         break;
                     }

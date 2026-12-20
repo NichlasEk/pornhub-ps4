@@ -10,6 +10,7 @@
 
 int main(int argc, char* argv[]) {
     platform::init_platform();
+    platform::pin_current_thread(0); // Core 0: UI + Piglet GPU render
     http::global_init();
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {

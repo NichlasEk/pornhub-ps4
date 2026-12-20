@@ -1,5 +1,6 @@
 #include "thumb_cache.hpp"
 #include "http_client.hpp"
+#include "platform.hpp"
 
 #include <SDL_image.h>
 
@@ -95,6 +96,7 @@ void ThumbCache::pump_uploads(SDL_Renderer* renderer, int max_per_frame) {
 }
 
 void ThumbCache::worker_loop() {
+    platform::pin_current_thread(5); // Core 5: background thumbnails
     // Persistent Keep-Alive HTTPS session per worker: reuses TCP+TLS across all thumbnails!
     http::Session session;
     std::vector<uint8_t> bytes;
