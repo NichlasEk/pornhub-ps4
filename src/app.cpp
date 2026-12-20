@@ -492,11 +492,11 @@ void App::update() {
             details_loading_ = false;
             if (details_ok_ && !pending_details_.qualities.empty()) {
                 current_details_ = std::move(pending_details_);
-                // Default to 480p on PS4 for fast buffering & smooth software decoding, best on Linux
+                // Default to 720p on PS4 (480p decoded in 6.5ms!), best on Linux
                 quality_idx_ = 0;
 #ifdef __PS4__
                 for (size_t i = 0; i < current_details_.qualities.size(); ++i) {
-                    if (current_details_.qualities[i].height <= 480) {
+                    if (current_details_.qualities[i].height <= 720) {
                         quality_idx_ = static_cast<int>(i);
                         break;
                     }

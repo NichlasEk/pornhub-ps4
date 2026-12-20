@@ -480,8 +480,9 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
     AVCodecContext* vctx = avcodec_alloc_context3(vcodec);
     avcodec_parameters_to_context(vctx, vpar);
 #ifdef __PS4__
-    // Fast single-threaded H.264 on Jaguar (avoids OpenOrbis pthread_cond deadlocks)
-    vctx->thread_count = 1;
+    // Fast H.264 on Jaguar (slice threading is deadlock-free on OpenOrbis)
+    vctx->thread_type = FF_THREAD_SLICE;
+    vctx->thread_count = 3;
     vctx->flags2 |= AV_CODEC_FLAG2_FAST;
     vctx->skip_loop_filter = AVDISCARD_NONREF;
 #else
@@ -589,29 +590,43 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
                     int h = frame->height;
                     if (w <= 0 || h <= 0) continue;
 
-                    // Compute PTS and pace video
+                    // Compute PTS and pace video cleanly at 1.0x real-time
                     int64_t pts = frame->best_effort_timestamp;
                     bool drop_publish = false;
                     if (pts != AV_NOPTS_VALUE) {
                         double pts_sec = pts * av_q2d(v_tb);
+                        auto now = std::chrono::steady_clock::now();
                         if (!have_first_pts) {
                             have_first_pts = true;
                             first_pts_sec = pts_sec;
-                            wall_start = std::chrono::steady_clock::now();
+                            wall_start = now;
                             pause_accum_sec = 0.0;
                         }
                         double rel = pts_sec - first_pts_sec;
+                        double elapsed = std::chrono::duration<double>(now - wall_start).count() - pause_accum_sec;
+                        double diff = rel - elapsed;
+
+                        // Resync clock on genuine timestamp discontinuity
+                        if (diff > 5.0 || diff < -2.0) {
+                            first_pts_sec = pts_sec;
+                            wall_start = now;
+                            pause_accum_sec = 0.0;
+                            rel = 0.0;
+                            diff = 0.0;
+                        }
+
                         current_time_.store(seg_base_sec + rel);
 
-                        double elapsed = std::chrono::duration<double>(
-                            std::chrono::steady_clock::now() - wall_start).count() - pause_accum_sec;
-                        double diff = rel - elapsed;
-                        if (diff > 0.005 && diff < 1.0) {
-                            vctx->skip_frame = AVDISCARD_DEFAULT;
-                            std::this_thread::sleep_for(
-                                std::chrono::milliseconds(static_cast<int>(diff * 1000.0)));
-                        } else if (diff < -0.15) {
-                            // Falling behind: skip non-reference frames to catch up smoothly
+                        while (diff > 0.004 && !stop_flag_.load() && !seek_requested_.load() && !paused_.load()) {
+                            int sleep_ms = std::min(15, static_cast<int>(diff * 1000.0));
+                            if (sleep_ms < 1) sleep_ms = 1;
+                            std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+                            now = std::chrono::steady_clock::now();
+                            elapsed = std::chrono::duration<double>(now - wall_start).count() - pause_accum_sec;
+                            diff = rel - elapsed;
+                        }
+
+                        if (diff < -0.15) {
                             vctx->skip_frame = AVDISCARD_NONREF;
                             drop_publish = true;
                         } else if (diff > -0.05) {
