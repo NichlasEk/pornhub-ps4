@@ -544,23 +544,22 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
     double seg_base_sec = segs[start_idx].start_sec;
     bool have_first_pts = false;
     double first_pts_sec = 0.0;
-    auto wall_start = std::chrono::steady_clock::now();
-    double pause_accum_sec = 0.0;
+    Uint32 wall_start_ms = SDL_GetTicks();
+    Uint32 pause_accum_ms = 0;
     int stat_frames = 0;
     double stat_decode_ms = 0.0;
-    auto stat_t0 = std::chrono::steady_clock::now();
+    Uint32 stat_t0_ms = SDL_GetTicks();
 
     state_.store(paused_.load() ? State::Paused : State::Playing);
     set_status("");
 
     while (!stop_flag_.load() && !seek_requested_.load()) {
         if (paused_.load()) {
-            auto p0 = std::chrono::steady_clock::now();
+            Uint32 p0 = SDL_GetTicks();
             while (paused_.load() && !stop_flag_.load() && !seek_requested_.load()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                SDL_Delay(15);
             }
-            auto p1 = std::chrono::steady_clock::now();
-            pause_accum_sec += std::chrono::duration<double>(p1 - p0).count();
+            pause_accum_ms += (SDL_GetTicks() - p0);
             if (stop_flag_.load() || seek_requested_.load()) break;
         }
 
@@ -568,7 +567,7 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
         if (audio_dev_ != 0) {
             while (SDL_GetQueuedAudioSize(audio_dev_) > 48000 * 2 * 2 * 8 &&
                    !stop_flag_.load() && !seek_requested_.load() && !paused_.load()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                SDL_Delay(10);
             }
         }
 
@@ -578,11 +577,11 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
         }
 
         if (pkt->stream_index == video_idx) {
-            auto dec_t0 = std::chrono::steady_clock::now();
+            Uint32 dec_t0 = SDL_GetTicks();
             if (avcodec_send_packet(vctx, pkt) == 0) {
                 while (avcodec_receive_frame(vctx, frame) == 0) {
-                    auto dec_t1 = std::chrono::steady_clock::now();
-                    stat_decode_ms += std::chrono::duration<double, std::milli>(dec_t1 - dec_t0).count();
+                    Uint32 dec_t1 = SDL_GetTicks();
+                    stat_decode_ms += static_cast<double>(dec_t1 - dec_t0);
                     dec_t0 = dec_t1;
                     ++stat_frames;
 
@@ -590,39 +589,43 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
                     int h = frame->height;
                     if (w <= 0 || h <= 0) continue;
 
-                    // Compute PTS and pace video cleanly at 1.0x real-time
+                    // Compute PTS and pace video cleanly at 1.0x real-time using SDL_GetTicks
                     int64_t pts = frame->best_effort_timestamp;
                     bool drop_publish = false;
                     if (pts != AV_NOPTS_VALUE) {
                         double pts_sec = pts * av_q2d(v_tb);
-                        auto now = std::chrono::steady_clock::now();
+                        Uint32 now_ms = SDL_GetTicks();
                         if (!have_first_pts) {
                             have_first_pts = true;
                             first_pts_sec = pts_sec;
-                            wall_start = now;
-                            pause_accum_sec = 0.0;
+                            wall_start_ms = now_ms;
+                            pause_accum_ms = 0;
                         }
                         double rel = pts_sec - first_pts_sec;
-                        double elapsed = std::chrono::duration<double>(now - wall_start).count() - pause_accum_sec;
+                        double elapsed = static_cast<double>(now_ms - wall_start_ms - pause_accum_ms) / 1000.0;
                         double diff = rel - elapsed;
 
                         // Resync clock on genuine timestamp discontinuity
-                        if (diff > 5.0 || diff < -2.0) {
+                        if (diff > 2.0 || diff < -2.0) {
                             first_pts_sec = pts_sec;
-                            wall_start = now;
-                            pause_accum_sec = 0.0;
+                            wall_start_ms = now_ms;
+                            pause_accum_ms = 0;
                             rel = 0.0;
                             diff = 0.0;
                         }
 
                         current_time_.store(seg_base_sec + rel);
 
-                        while (diff > 0.004 && !stop_flag_.load() && !seek_requested_.load() && !paused_.load()) {
+                        // Bounded sleep (never more than 500ms for a single frame)
+                        int waited_ms = 0;
+                        while (diff > 0.004 && waited_ms < 500 &&
+                               !stop_flag_.load() && !seek_requested_.load() && !paused_.load()) {
                             int sleep_ms = std::min(15, static_cast<int>(diff * 1000.0));
                             if (sleep_ms < 1) sleep_ms = 1;
-                            std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
-                            now = std::chrono::steady_clock::now();
-                            elapsed = std::chrono::duration<double>(now - wall_start).count() - pause_accum_sec;
+                            SDL_Delay(static_cast<Uint32>(sleep_ms));
+                            waited_ms += sleep_ms;
+                            now_ms = SDL_GetTicks();
+                            elapsed = static_cast<double>(now_ms - wall_start_ms - pause_accum_ms) / 1000.0;
                             diff = rel - elapsed;
                         }
 
@@ -634,10 +637,10 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
                         }
                     }
 
-                    // Periodic telemetry to player.log (every 1.5s)
-                    double stat_dt = std::chrono::duration<double>(
-                        std::chrono::steady_clock::now() - stat_t0).count();
-                    if (stat_dt >= 1.5) {
+                    // Periodic telemetry to player.log (every 2s)
+                    Uint32 now_stat = SDL_GetTicks();
+                    double stat_dt = static_cast<double>(now_stat - stat_t0_ms) / 1000.0;
+                    if (stat_dt >= 2.0) {
                         size_t ring_kb = 0;
                         {
                             std::lock_guard<std::mutex> lk(reader.mtx);
@@ -651,7 +654,7 @@ bool HlsPlayer::play_from_segment(const std::vector<Segment>& segs, size_t start
                              " audio_ms=" + std::to_string(aq_ms));
                         stat_frames = 0;
                         stat_decode_ms = 0.0;
-                        stat_t0 = std::chrono::steady_clock::now();
+                        stat_t0_ms = now_stat;
                     }
 
                     if (drop_publish) continue;
@@ -832,6 +835,7 @@ void HlsPlayer::render(SDL_Renderer* renderer, int win_w, int win_h) {
             latest_frame_.width > 0 && latest_frame_.height > 0) {
             std::swap(upload_frame_, latest_frame_);
             uploaded_serial_ = upload_frame_.serial;
+            latest_frame_.serial = uploaded_serial_; // prevent swap ping-pong!
             have_new = true;
         }
     }
