@@ -1,7 +1,7 @@
 # Pornhub PS4 - Dual-target Makefile (Linux desktop + PS4 PacBrew OpenOrbis PKG)
 
 TITLE       := Pornhub PS4
-VERSION     := 01.00
+VERSION     := 01.10
 TITLE_ID    := PHUB00002
 CONTENT_ID  := IV0001-PHUB00002_00-PHUB000020100000
 
@@ -97,7 +97,7 @@ sce_sys/param.sfo: Makefile
 	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_new $@
 	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ APP_TYPE --type Integer --maxsize 4 --value 1
 	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ APP_VER --type Utf8 --maxsize 8 --value '$(VERSION)'
-	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ ATTRIBUTE --type Integer --maxsize 4 --value 0
+	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ ATTRIBUTE --type Integer --maxsize 4 --value 16384
 	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ CATEGORY --type Utf8 --maxsize 4 --value 'gde'
 	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ FORMAT --type Utf8 --maxsize 4 --value 'obs'
 	$(OPENORBIS)/bin/linux/PkgTool.Core sfo_setentry $@ CONTENT_ID --type Utf8 --maxsize 48 --value '$(CONTENT_ID)'

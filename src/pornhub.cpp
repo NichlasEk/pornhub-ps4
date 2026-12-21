@@ -340,6 +340,23 @@ bool fetch_video_details(const std::string& vkey,
     out_details.thumb_url = extract_json_str(fv_json, "image_url");
     out_details.duration_sec = extract_json_int(fv_json, "video_duration");
 
+    // Detect VR video from flashvars JSON flags or title cues
+    if (fv_json.find("\"isVR\":1") != std::string::npos ||
+        fv_json.find("\"isVR\":true") != std::string::npos ||
+        fv_json.find("\"vr\":true") != std::string::npos ||
+        fv_json.find("\"projection\"") != std::string::npos ||
+        html.find("vrPlayer") != std::string::npos) {
+        out_details.is_vr = true;
+    } else {
+        std::string up = out_details.title;
+        for (char& ch : up) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        if (up.find(" VR") != std::string::npos || up.find("VR ") != std::string::npos ||
+            up.find("[VR]") != std::string::npos || up.find("(VR)") != std::string::npos ||
+            up.find("180 SBS") != std::string::npos || up.find("PSVR") != std::string::npos) {
+            out_details.is_vr = true;
+        }
+    }
+
     // Parse mediaDefinitions array
     size_t md_pos = fv_json.find("\"mediaDefinitions\"");
     if (md_pos == std::string::npos) return false;

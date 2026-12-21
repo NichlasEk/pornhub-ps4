@@ -15,6 +15,11 @@ Native C++17 homebrew Pornhub client for **PlayStation 4** (jailbroken / GoldHEN
 - **Browse & Discover**: Popular, Latest, Top Rated, and 22 Categories with 4-column thumbnail grid and pagination
 - **Built-in Search**: DualShock 4 + Keyboard On-Screen Keyboard (OSK)
 - **Responsive Playback Controls**: Debounced visual scrubber with sub-segment seeking, quality switching (`1080p` / `720p` / `480p` / `240p`), volume control, and instant prev/next video
+- **VR Video Player (180° SBS, 180° Top-Bottom & 360°)**:
+  - GPU-accelerated spherical projection via `SDL_RenderGeometry` (no extra CPU copy)
+  - **2D Magic-Window Pan Mode**: Watch VR videos on a regular TV/monitor and look around smoothly with the **Right Stick**, **DualShock 4 Gyroscope**, or **Mouse Drag**
+  - **PSVR Stereo Output Mode (Experimental)**: Dual 960×1080 side-by-side stereo viewports with PSVR1 radial barrel distortion, IPD offset, and lens vignette (`param.sfo` PSVR-supported hybrid flag enabled; native `libSceHmd` head-tracking coming soon!)
+  - Auto-detects VR videos from the VR category or video metadata
 - **Favorites & Watch History**: Saved locally in `/data/pornhub_ps4/` on PS4 (`./data/` on Linux)
 
 ## Installation (PS4)
@@ -36,6 +41,11 @@ Native C++17 homebrew Pornhub client for **PlayStation 4** (jailbroken / GoldHEN
 | Prev / Next Page (Grid) / Prev / Next Video (Player) | L2 / R2 | PgUp / PgDn |
 | Seek ±15s (Player) | Left / Right | Left / Right |
 | Volume (Player) | Up / Down | Up / Down |
+| Cycle VR Mode (Flat / 180° SBS / 180° TB / 360° / PSVR Stereo) | R3 (Right Stick Click) | V |
+| Look Around in VR Mode | Right Stick | Left-Click Drag / I, J, K, L |
+| Recenter VR View | L3 (Left Stick Click) | R |
+| Toggle DualShock 4 Gyro Look (VR Mode) | Touchpad Click | G |
+| Adjust VR Field of View (FOV) | — | Mouse Wheel / `+` / `-` |
 
 ## Building from Source
 

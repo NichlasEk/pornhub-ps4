@@ -52,6 +52,8 @@ private:
     void open_video(const pornhub::VideoItem& item);
     void close_player();
     void cycle_quality();
+    void cycle_vr_mode();
+    void recenter_vr();
 
     void on_nav(int dx, int dy);
     void on_confirm();
@@ -146,4 +148,11 @@ private:
 
     // Controller stick debounce
     Uint32 last_stick_move_ = 0;
+
+    // VR camera look state (right stick, mouse drag, DS4 gyro)
+    float rstick_x_ = 0.0f;
+    float rstick_y_ = 0.0f;
+    bool mouse_dragging_ = false;
+    bool vr_gyro_enabled_ = false;
+    Uint32 last_update_ms_ = 0;
 };

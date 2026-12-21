@@ -197,7 +197,24 @@ void App::close_player() {
     details_cancel_.store(false);
     details_loading_ = false;
     player_.stop();
+    player_.vr().set_mode(VrMode::Off);
+    rstick_x_ = 0.0f;
+    rstick_y_ = 0.0f;
+    mouse_dragging_ = false;
     screen_ = Screen::Browse;
+}
+
+void App::cycle_vr_mode() {
+    player_.vr().cycle_mode();
+    show_toast(std::string("VR Mode: ") + vr_mode_name(player_.vr().mode()), 2200);
+    osd_visible_until_ = SDL_GetTicks() + 4500;
+}
+
+void App::recenter_vr() {
+    if (!vr_mode_is_active(player_.vr().mode())) return;
+    player_.vr().recenter();
+    show_toast("VR View Recentered");
+    osd_visible_until_ = SDL_GetTicks() + 2500;
 }
 
 void App::cycle_quality() {
@@ -430,6 +447,48 @@ void App::handle_event(const SDL_Event& ev) {
             case SDLK_RIGHTBRACKET:       on_tab_step(1); break;
             case SDLK_PAGEUP:             on_page_step(-1); break;
             case SDLK_PAGEDOWN:           on_page_step(1); break;
+            case SDLK_v:
+                if (screen_ == Screen::Player) cycle_vr_mode();
+                break;
+            case SDLK_r:
+                if (screen_ == Screen::Player) recenter_vr();
+                break;
+            case SDLK_g:
+                if (screen_ == Screen::Player && vr_mode_is_active(player_.vr().mode())) {
+                    vr_gyro_enabled_ = !vr_gyro_enabled_;
+                    show_toast(vr_gyro_enabled_ ? "DS4 Gyro Look: ON" : "DS4 Gyro Look: OFF");
+                }
+                break;
+            case SDLK_EQUALS:
+            case SDLK_KP_PLUS:
+                if (screen_ == Screen::Player && vr_mode_is_active(player_.vr().mode())) {
+                    player_.vr().adjust_fov(-5.0f);
+                    show_toast("VR FOV: " + std::to_string(static_cast<int>(player_.vr().fov_deg())) + " deg");
+                }
+                break;
+            case SDLK_MINUS:
+            case SDLK_KP_MINUS:
+                if (screen_ == Screen::Player && vr_mode_is_active(player_.vr().mode())) {
+                    player_.vr().adjust_fov(5.0f);
+                    show_toast("VR FOV: " + std::to_string(static_cast<int>(player_.vr().fov_deg())) + " deg");
+                }
+                break;
+            case SDLK_j:
+                if (screen_ == Screen::Player && vr_mode_is_active(player_.vr().mode()))
+                    player_.vr().add_look_delta(-0.12f, 0.0f);
+                break;
+            case SDLK_l:
+                if (screen_ == Screen::Player && vr_mode_is_active(player_.vr().mode()))
+                    player_.vr().add_look_delta(0.12f, 0.0f);
+                break;
+            case SDLK_i:
+                if (screen_ == Screen::Player && vr_mode_is_active(player_.vr().mode()))
+                    player_.vr().add_look_delta(0.0f, 0.10f);
+                break;
+            case SDLK_k:
+                if (screen_ == Screen::Player && vr_mode_is_active(player_.vr().mode()))
+                    player_.vr().add_look_delta(0.0f, -0.10f);
+                break;
             default: break;
         }
         return;
@@ -447,6 +506,19 @@ void App::handle_event(const SDL_Event& ev) {
             case SDL_CONTROLLER_BUTTON_Y:          on_search_or_quality(); break; // Triangle
             case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:  on_tab_step(-1); break;     // L1
             case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: on_tab_step( 1); break;     // R1
+            case SDL_CONTROLLER_BUTTON_RIGHTSTICK:
+                if (screen_ == Screen::Player) cycle_vr_mode();
+                break;
+            case SDL_CONTROLLER_BUTTON_LEFTSTICK:
+                if (screen_ == Screen::Player) recenter_vr();
+                break;
+            case SDL_CONTROLLER_BUTTON_TOUCHPAD:
+            case SDL_CONTROLLER_BUTTON_BACK:
+                if (screen_ == Screen::Player && vr_mode_is_active(player_.vr().mode())) {
+                    vr_gyro_enabled_ = !vr_gyro_enabled_;
+                    show_toast(vr_gyro_enabled_ ? "DS4 Gyro Look: ON" : "DS4 Gyro Look: OFF");
+                }
+                break;
             case SDL_CONTROLLER_BUTTON_START:
                 if (osk_.is_open()) {
                     auto res = osk_.handle_nav(0, 0, false, false, false, false, true);
@@ -485,14 +557,51 @@ void App::handle_event(const SDL_Event& ev) {
                 last_stick_move_ = now;
                 on_nav(0, ev.caxis.value > 0 ? 1 : -1);
             }
+        } else if (ev.caxis.axis == SDL_CONTROLLER_AXIS_RIGHTX) {
+            float v = static_cast<float>(ev.caxis.value) / 32767.0f;
+            rstick_x_ = (std::fabs(v) > 0.14f) ? v : 0.0f;
+        } else if (ev.caxis.axis == SDL_CONTROLLER_AXIS_RIGHTY) {
+            float v = static_cast<float>(ev.caxis.value) / 32767.0f;
+            rstick_y_ = (std::fabs(v) > 0.14f) ? v : 0.0f;
+        }
+        return;
+    }
+
+    if (screen_ == Screen::Player && vr_mode_is_active(player_.vr().mode())) {
+        if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_LEFT) {
+            mouse_dragging_ = true;
+        } else if (ev.type == SDL_MOUSEBUTTONUP && ev.button.button == SDL_BUTTON_LEFT) {
+            mouse_dragging_ = false;
+        } else if (ev.type == SDL_MOUSEMOTION && mouse_dragging_) {
+            player_.vr().add_look_delta(ev.motion.xrel * 0.0045f, -ev.motion.yrel * 0.0045f);
+        } else if (ev.type == SDL_MOUSEWHEEL) {
+            player_.vr().adjust_fov(-ev.wheel.y * 4.0f);
+            show_toast("VR FOV: " + std::to_string(static_cast<int>(player_.vr().fov_deg())) + " deg");
+        } else if (ev.type == SDL_CONTROLLERSENSORUPDATE &&
+                   ev.csensor.sensor == SDL_SENSOR_GYRO && vr_gyro_enabled_) {
+            // Gyro data is in rad/s (x=pitch, y=yaw, z=roll); integrate at ~250Hz nominal step
+            constexpr float kGyroDt = 1.0f / 200.0f;
+            float dpitch = ev.csensor.data[0] * kGyroDt;
+            float dyaw   = -ev.csensor.data[1] * kGyroDt;
+            if (std::fabs(dyaw) > 0.0002f || std::fabs(dpitch) > 0.0002f) {
+                player_.vr().add_look_delta(dyaw, dpitch);
+            }
         }
     }
 }
 
 void App::update() {
+    Uint32 now_ms = SDL_GetTicks();
+    float dt = (last_update_ms_ > 0) ? std::min(0.1f, static_cast<float>(now_ms - last_update_ms_) / 1000.0f) : 0.016f;
+    last_update_ms_ = now_ms;
+
     thumbs_.pump_uploads(renderer_, 4);
     if (screen_ == Screen::Player) {
         player_.update();
+        if (vr_mode_is_active(player_.vr().mode()) && (rstick_x_ != 0.0f || rstick_y_ != 0.0f)) {
+            constexpr float kLookSpeed = 1.85f; // rad/s
+            player_.vr().add_look_delta(rstick_x_ * kLookSpeed * dt, -rstick_y_ * kLookSpeed * dt);
+        }
     }
 
     // Check async feed loader
@@ -530,6 +639,15 @@ void App::update() {
                 }
 #endif
                 player_.play(current_details_.qualities[quality_idx_].hls_url, 0.0);
+
+                // Auto-enable VR 180 Pan if this video is VR (from metadata or VR category)
+                bool from_vr_cat = (tab_ == Tab::Categories && in_category_feed_ && active_category_.name == "VR");
+                if (current_details_.is_vr || from_vr_cat) {
+                    player_.vr().set_mode(VrMode::Vr180_2D);
+                    show_toast("VR Detected: VR 180 Pan ([R3 / V] for PSVR)", 3200);
+                } else {
+                    player_.vr().set_mode(VrMode::Off);
+                }
                 osd_visible_until_ = SDL_GetTicks() + 4500;
             } else {
                 player_error_ = "Could not extract playable HLS stream for this video.";
@@ -839,6 +957,15 @@ void App::render_player() {
         draw_text_centered(font_bold_, qlabel, qbox, SDL_Color{0, 0, 0, 255});
     }
 
+    // VR Mode badge
+    if (vr_mode_is_active(player_.vr().mode())) {
+        std::string vrlabel = vr_mode_name(player_.vr().mode());
+        SDL_Rect vbox{kWidth - 400, 20, 236, 42};
+        SDL_SetRenderDrawColor(renderer_, 32, 140, 255, 230);
+        SDL_RenderFillRect(renderer_, &vbox);
+        draw_text_centered(font_bold_, vrlabel, vbox, SDL_Color{255, 255, 255, 255});
+    }
+
     // Bottom bar with progress bar
     SDL_Rect bot{0, kHeight - 130, kWidth, 130};
     SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 200);
@@ -868,9 +995,10 @@ void App::render_player() {
     if (store_.is_favorite(current_video_item_.vkey)) time_str += "   [FAVORITED]";
     draw_text(font_regular_, time_str, 48, kHeight - 72, SDL_Color{240, 240, 240, 255});
 
-    std::string p_hints =
-        "[X] Play/Pause   [Left/Right] -/+15s   [Up/Down] Vol   [L1/R1] -/+60s   "
-        "[L2/R2] Prev/Next   [Triangle] Quality   [Square] Fav   [O] Back";
+    std::string p_hints = vr_mode_is_active(player_.vr().mode())
+        ? "[R-Stick / Drag] Look   [R3 / V] VR Mode   [L3 / R] Recenter   [Touchpad / G] Gyro   [Triangle] Quality   [O] Back"
+        : "[X] Play/Pause   [Left/Right] -/+15s   [Up/Down] Vol   [L1/R1] -/+60s   "
+          "[R3 / V] VR Mode   [Triangle] Quality   [Square] Fav   [O] Back";
     SDL_Rect hbox{48, kHeight - 36, kWidth - 96, 28};
     draw_text_centered(font_small_, p_hints, hbox, SDL_Color{170, 170, 170, 255});
 

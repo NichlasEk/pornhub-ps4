@@ -1,5 +1,7 @@
 #pragma once
 
+#include "vr_renderer.hpp"
+
 #include <SDL.h>
 #include <atomic>
 #include <condition_variable>
@@ -48,6 +50,9 @@ public:
 
     // Must be called on the main SDL render thread
     void render(SDL_Renderer* renderer, int win_w, int win_h);
+
+    VrRenderer& vr() { return vr_; }
+    const VrRenderer& vr() const { return vr_; }
 
     struct Segment {
         std::string url;
@@ -113,4 +118,5 @@ private:
     int tex_h_ = 0;
 
     SDL_AudioDeviceID audio_dev_ = 0;
+    VrRenderer vr_;
 };

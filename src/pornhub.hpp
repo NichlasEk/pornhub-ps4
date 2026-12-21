@@ -26,6 +26,7 @@ struct VideoDetails {
     std::string title;
     std::string thumb_url;
     int duration_sec = 0;
+    bool is_vr = false;
     std::vector<StreamQuality> qualities;
 };
 

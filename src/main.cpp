@@ -87,7 +87,12 @@ int main(int argc, char* argv[]) {
     for (int i = 0; i < SDL_NumJoysticks(); ++i) {
         if (SDL_IsGameController(i)) {
             pad = SDL_GameControllerOpen(i);
-            if (pad) break;
+            if (pad) {
+                if (SDL_GameControllerHasSensor(pad, SDL_SENSOR_GYRO)) {
+                    SDL_GameControllerSetSensorEnabled(pad, SDL_SENSOR_GYRO, SDL_TRUE);
+                }
+                break;
+            }
         }
     }
 
@@ -102,6 +107,9 @@ int main(int argc, char* argv[]) {
                     if (ev.type == SDL_CONTROLLERDEVICEADDED && !pad) {
                         if (SDL_IsGameController(ev.cdevice.which)) {
                             pad = SDL_GameControllerOpen(ev.cdevice.which);
+                            if (pad && SDL_GameControllerHasSensor(pad, SDL_SENSOR_GYRO)) {
+                                SDL_GameControllerSetSensorEnabled(pad, SDL_SENSOR_GYRO, SDL_TRUE);
+                            }
                         }
                     } else if (ev.type == SDL_CONTROLLERDEVICEREMOVED && pad) {
                         if (SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad)) == ev.cdevice.which) {

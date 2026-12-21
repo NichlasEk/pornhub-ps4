@@ -1030,20 +1030,22 @@ void HlsPlayer::render(SDL_Renderer* renderer, int win_w, int win_h) {
     SDL_RenderClear(renderer);
 
     if (video_tex_ && tex_w_ > 0 && tex_h_ > 0) {
-        double video_ar = static_cast<double>(tex_w_) / static_cast<double>(tex_h_);
-        double win_ar = static_cast<double>(win_w) / static_cast<double>(win_h);
-        SDL_Rect dst{};
-        if (video_ar > win_ar) {
-            dst.w = win_w;
-            dst.h = static_cast<int>(win_w / video_ar);
-            dst.x = 0;
-            dst.y = (win_h - dst.h) / 2;
-        } else {
-            dst.h = win_h;
-            dst.w = static_cast<int>(win_h * video_ar);
-            dst.x = (win_w - dst.w) / 2;
-            dst.y = 0;
+        if (!vr_.render(renderer, video_tex_, win_w, win_h)) {
+            double video_ar = static_cast<double>(tex_w_) / static_cast<double>(tex_h_);
+            double win_ar = static_cast<double>(win_w) / static_cast<double>(win_h);
+            SDL_Rect dst{};
+            if (video_ar > win_ar) {
+                dst.w = win_w;
+                dst.h = static_cast<int>(win_w / video_ar);
+                dst.x = 0;
+                dst.y = (win_h - dst.h) / 2;
+            } else {
+                dst.h = win_h;
+                dst.w = static_cast<int>(win_h * video_ar);
+                dst.x = (win_w - dst.w) / 2;
+                dst.y = 0;
+            }
+            SDL_RenderCopy(renderer, video_tex_, nullptr, &dst);
         }
-        SDL_RenderCopy(renderer, video_tex_, nullptr, &dst);
     }
 }
