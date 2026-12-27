@@ -49,7 +49,7 @@ bool App::init(SDL_Renderer* renderer) {
     }
 
     store_.load();
-    thumbs_.start(2);
+    thumbs_.start(6);
     switch_tab(Tab::Popular);
     return true;
 }
@@ -80,6 +80,8 @@ void App::switch_tab(Tab t) {
     page_ = 1;
     selected_idx_ = 0;
     scroll_row_ = 0;
+    pagination_focus_ = 0;
+    last_priority_row_ = -1;
     in_category_feed_ = false;
 
     if (tab_ == Tab::Categories) {
@@ -119,8 +121,10 @@ void App::start_fetch_feed() {
     items_.clear();
     selected_idx_ = 0;
     scroll_row_ = 0;
+    pagination_focus_ = 0;
+    last_priority_row_ = -1;
     feed_loading_ = true;
-    feed_status_ = "Loading videos...";
+    feed_status_ = "Loading page " + std::to_string(page_) + "...";
 
     {
         std::lock_guard<std::mutex> lk(feed_mtx_);
@@ -265,12 +269,31 @@ void App::on_nav(int dx, int dy) {
 
     int n = static_cast<int>(items_.size());
     if (n == 0) return;
+
+    if (pagination_focus_ != 0) {
+        if (dy < 0) {
+            pagination_focus_ = 0;
+        } else if (dx < 0 && page_ > 1) {
+            pagination_focus_ = 1;
+        } else if (dx > 0) {
+            pagination_focus_ = 2;
+        }
+        return;
+    }
+
+    int cur_row = selected_idx_ / kCols;
+    int last_row = (n - 1) / kCols;
+    if (dy > 0 && cur_row >= last_row && is_paginated_tab()) {
+        pagination_focus_ = 2; // Focus "Next Page >"
+        return;
+    }
+
     int next = selected_idx_ + dx + dy * kCols;
     if (next < 0) next = 0;
     if (next >= n) next = n - 1;
     selected_idx_ = next;
 
-    int cur_row = selected_idx_ / kCols;
+    cur_row = selected_idx_ / kCols;
     if (cur_row < scroll_row_) scroll_row_ = cur_row;
     if (cur_row >= scroll_row_ + 3) scroll_row_ = cur_row - 2;
 }
@@ -301,6 +324,15 @@ void App::on_confirm() {
             page_ = 1;
             start_fetch_feed();
         }
+        return;
+    }
+
+    if (pagination_focus_ == 1) {
+        on_page_step(-1);
+        return;
+    }
+    if (pagination_focus_ == 2) {
+        on_page_step(1);
         return;
     }
 
@@ -373,6 +405,13 @@ void App::on_tab_step(int delta) {
     switch_tab(static_cast<Tab>(next));
 }
 
+bool App::is_paginated_tab() const {
+    if (tab_ == Tab::Favorites || tab_ == Tab::History) return false;
+    if (tab_ == Tab::Categories && !in_category_feed_) return false;
+    if (tab_ == Tab::Search && search_query_.empty()) return false;
+    return true;
+}
+
 void App::on_page_step(int delta) {
     if (osk_.is_open()) return;
     if (screen_ == Screen::Player) {
@@ -386,9 +425,7 @@ void App::on_page_step(int delta) {
         }
         return;
     }
-    if (tab_ == Tab::Favorites || tab_ == Tab::History) return;
-    if (tab_ == Tab::Categories && !in_category_feed_) return;
-    if (tab_ == Tab::Search && search_query_.empty()) return;
+    if (!is_paginated_tab()) return;
 
     int next_page = std::max(1, page_ + delta);
     if (next_page != page_) {
@@ -537,15 +574,19 @@ void App::handle_event(const SDL_Event& ev) {
 
     if (ev.type == SDL_CONTROLLERAXISMOTION) {
         Uint32 now = SDL_GetTicks();
-        if (ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT && ev.caxis.value > 20000) {
-            if (now - last_stick_move_ > 300) {
-                last_stick_move_ = now;
+        if (ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT) {
+            if (ev.caxis.value > 16000 && !l2_held_) {
+                l2_held_ = true;
                 on_page_step(-1);
+            } else if (ev.caxis.value < 8000) {
+                l2_held_ = false;
             }
-        } else if (ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT && ev.caxis.value > 20000) {
-            if (now - last_stick_move_ > 300) {
-                last_stick_move_ = now;
+        } else if (ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
+            if (ev.caxis.value > 16000 && !r2_held_) {
+                r2_held_ = true;
                 on_page_step(1);
+            } else if (ev.caxis.value < 8000) {
+                r2_held_ = false;
             }
         } else if (ev.caxis.axis == SDL_CONTROLLER_AXIS_LEFTX && std::abs(ev.caxis.value) > 20000) {
             if (now - last_stick_move_ > 180) {
@@ -595,7 +636,7 @@ void App::update() {
     float dt = (last_update_ms_ > 0) ? std::min(0.1f, static_cast<float>(now_ms - last_update_ms_) / 1000.0f) : 0.016f;
     last_update_ms_ = now_ms;
 
-    thumbs_.pump_uploads(renderer_, 4);
+    thumbs_.pump_uploads(renderer_, 6);
     if (screen_ == Screen::Player) {
         player_.update();
         if (vr_mode_is_active(player_.vr().mode()) && (rstick_x_ != 0.0f || rstick_y_ != 0.0f)) {
@@ -612,6 +653,7 @@ void App::update() {
             feed_loading_ = false;
             if (feed_ok_) {
                 items_ = std::move(pending_items_);
+                last_priority_row_ = -1;
                 feed_status_.clear();
             } else {
                 items_.clear();
@@ -811,16 +853,31 @@ void App::render_browse_grid() {
     }
 
     constexpr int kCols = 4;
-    int margin_x = 44;
-    int start_y = 110;
+    constexpr int kRowsVisible = 3;
+    int card_w = 384;
+    int thumb_h = 216; // Exact 16:9
+    int card_h = thumb_h + 72; // 288px total: 3 rows fit cleanly above pagination & footer
     int gap_x = 24;
-    int gap_y = 22;
-    int card_w = (kWidth - margin_x * 2 - gap_x * (kCols - 1)) / kCols;
-    int thumb_h = (card_w * 9) / 16; // 16:9
-    int card_h = thumb_h + 92;
+    int gap_y = 13;
+    int margin_x = (kWidth - (kCols * card_w + (kCols - 1) * gap_x)) / 2;
+    int start_y = 100;
 
     int first_idx = scroll_row_ * kCols;
-    int max_visible = 12; // 3 rows x 4 cols
+    int max_visible = kCols * kRowsVisible; // 12 cards (3 rows x 4 cols)
+
+    // Prioritize visible thumbnails (plus 1 row prefetch) whenever scroll_row_ or feed changes
+    if (last_priority_row_ != scroll_row_) {
+        last_priority_row_ = scroll_row_;
+        std::vector<std::string> prio;
+        prio.reserve(max_visible + kCols);
+        int prefetch_end = std::min(static_cast<int>(items_.size()), first_idx + max_visible + kCols);
+        for (int i = first_idx; i < prefetch_end; ++i) {
+            if (!items_[i].thumb_url.empty()) {
+                prio.push_back(items_[i].thumb_url);
+            }
+        }
+        thumbs_.set_visible_urls(prio);
+    }
 
     for (int vis = 0; vis < max_visible; ++vis) {
         int idx = first_idx + vis;
@@ -830,7 +887,7 @@ void App::render_browse_grid() {
         int c = vis % kCols;
         int x = margin_x + c * (card_w + gap_x);
         int y = start_y + r * (card_h + gap_y);
-        bool sel = (idx == selected_idx_);
+        bool sel = (pagination_focus_ == 0 && idx == selected_idx_);
 
         const auto& item = items_[idx];
 
@@ -852,7 +909,7 @@ void App::render_browse_grid() {
 
         // Duration pill
         if (!item.duration.empty()) {
-            SDL_Rect dur_bg{x + card_w - 84, y + thumb_h - 32, 76, 26};
+            SDL_Rect dur_bg{x + card_w - 84, y + thumb_h - 30, 76, 24};
             SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
             SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 200);
             SDL_RenderFillRect(renderer_, &dur_bg);
@@ -861,18 +918,21 @@ void App::render_browse_grid() {
 
         // Favorite badge
         if (store_.is_favorite(item.vkey)) {
-            SDL_Rect fav_bg{x + 8, y + 8, 46, 26};
+            SDL_Rect fav_bg{x + 8, y + 8, 46, 24};
             SDL_SetRenderDrawColor(renderer_, 255, 144, 0, 230);
             SDL_RenderFillRect(renderer_, &fav_bg);
             draw_text_centered(font_small_, "FAV", fav_bg, SDL_Color{0, 0, 0, 255});
         }
 
-        // Title (clamped to ~52 chars)
+        // Title (clipped to 2 lines so it never overlaps views)
         std::string short_title = item.title;
         if (short_title.size() > 54) short_title = short_title.substr(0, 51) + "...";
-        draw_text(font_small_, short_title, x + 10, y + thumb_h + 8,
+        SDL_Rect title_clip{x + 10, y + thumb_h + 4, card_w - 20, 44};
+        SDL_RenderSetClipRect(renderer_, &title_clip);
+        draw_text(font_small_, short_title, x + 10, y + thumb_h + 4,
                   sel ? SDL_Color{255, 255, 255, 255} : SDL_Color{220, 220, 220, 255},
                   card_w - 20);
+        SDL_RenderSetClipRect(renderer_, nullptr);
 
         // Meta line (views + rating)
         std::string meta;
@@ -882,7 +942,7 @@ void App::render_browse_grid() {
             meta += item.rating;
         }
         if (!meta.empty()) {
-            draw_text(font_small_, meta, x + 10, y + card_h - 28, SDL_Color{150, 150, 150, 255});
+            draw_text(font_small_, meta, x + 10, y + card_h - 24, SDL_Color{150, 150, 150, 255});
         }
 
         // Focus orange border (4px thick)
@@ -893,6 +953,58 @@ void App::render_browse_grid() {
                 SDL_RenderDrawRect(renderer_, &border);
             }
         }
+    }
+
+    // Bottom pagination & scroll indicator bar (y = 994..1028, cleanly above footer at 1032)
+    int total_items = static_cast<int>(items_.size());
+    int show_first = first_idx + 1;
+    int show_last = std::min(total_items, first_idx + max_visible);
+
+    if (is_paginated_tab()) {
+        int bar_y = 994;
+        int btn_w = 220;
+        int btn_h = 34;
+
+        // Prev Page button
+        bool can_prev = (page_ > 1);
+        bool prev_sel = (pagination_focus_ == 1);
+        SDL_Rect prev_box{margin_x, bar_y, btn_w, btn_h};
+        SDL_SetRenderDrawColor(renderer_,
+                               prev_sel ? 255 : (can_prev ? 34 : 20),
+                               prev_sel ? 144 : (can_prev ? 34 : 20),
+                               prev_sel ? 0   : (can_prev ? 34 : 20), 255);
+        SDL_RenderFillRect(renderer_, &prev_box);
+        SDL_SetRenderDrawColor(renderer_, prev_sel ? 255 : 65, prev_sel ? 180 : 65, prev_sel ? 60 : 65, 255);
+        SDL_RenderDrawRect(renderer_, &prev_box);
+        draw_text_centered(font_small_, "[L2] < Prev Page", prev_box,
+                           prev_sel ? SDL_Color{0, 0, 0, 255}
+                                    : (can_prev ? SDL_Color{225, 225, 225, 255} : SDL_Color{90, 90, 90, 255}));
+
+        // Center page & item range info
+        std::string info = "Page " + std::to_string(page_) + "   |   Items " +
+                           std::to_string(show_first) + "-" + std::to_string(show_last) +
+                           " of " + std::to_string(total_items);
+        SDL_Rect info_box{margin_x + btn_w + 16, bar_y,
+                          kWidth - 2 * margin_x - 2 * btn_w - 32, btn_h};
+        draw_text_centered(font_small_, info, info_box, SDL_Color{170, 170, 170, 255});
+
+        // Next Page button
+        bool next_sel = (pagination_focus_ == 2);
+        SDL_Rect next_box{kWidth - margin_x - btn_w, bar_y, btn_w, btn_h};
+        SDL_SetRenderDrawColor(renderer_,
+                               next_sel ? 255 : 34,
+                               next_sel ? 144 : 34,
+                               next_sel ? 0   : 34, 255);
+        SDL_RenderFillRect(renderer_, &next_box);
+        SDL_SetRenderDrawColor(renderer_, next_sel ? 255 : 65, next_sel ? 180 : 65, next_sel ? 60 : 65, 255);
+        SDL_RenderDrawRect(renderer_, &next_box);
+        draw_text_centered(font_small_, "Next Page > [R2]", next_box,
+                           next_sel ? SDL_Color{0, 0, 0, 255} : SDL_Color{225, 225, 225, 255});
+    } else if (total_items > max_visible) {
+        std::string info = "Items " + std::to_string(show_first) + "-" +
+                           std::to_string(show_last) + " of " + std::to_string(total_items);
+        SDL_Rect info_box{margin_x, 994, kWidth - 2 * margin_x, 34};
+        draw_text_centered(font_small_, info, info_box, SDL_Color{170, 170, 170, 255});
     }
 }
 

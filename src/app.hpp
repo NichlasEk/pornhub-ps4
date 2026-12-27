@@ -62,6 +62,7 @@ private:
     void on_search_or_quality();
     void on_tab_step(int delta);
     void on_page_step(int delta);
+    bool is_paginated_tab() const;
 
     void render_header();
     void render_browse_grid();
@@ -104,6 +105,8 @@ private:
     int page_ = 1;
     int selected_idx_ = 0;
     int scroll_row_ = 0;
+    int pagination_focus_ = 0; // 0 = grid, 1 = Prev Page, 2 = Next Page
+    int last_priority_row_ = -1;
 
     // Categories browsing state
     bool in_category_feed_ = false;
@@ -146,8 +149,10 @@ private:
     ThumbCache thumbs_;
     storage::UserStore store_;
 
-    // Controller stick debounce
+    // Controller stick debounce & trigger edge latches
     Uint32 last_stick_move_ = 0;
+    bool l2_held_ = false;
+    bool r2_held_ = false;
 
     // VR camera look state (right stick, mouse drag, DS4 gyro)
     float rstick_x_ = 0.0f;

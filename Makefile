@@ -1,7 +1,7 @@
 # Pornhub PS4 - Dual-target Makefile (Linux desktop + PS4 PacBrew OpenOrbis PKG)
 
 TITLE       := Pornhub PS4
-VERSION     := 01.10
+VERSION     := 01.11
 TITLE_ID    := PHUB00002
 CONTENT_ID  := IV0001-PHUB00002_00-PHUB000020100000
 
